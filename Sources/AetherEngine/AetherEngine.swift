@@ -3608,6 +3608,7 @@ public final class AetherEngine: ObservableObject {
     /// not a slot (audit FEA-103): a channel with two undecodable tracks would otherwise re-hang on the
     /// second one, after the viewer's pick, with nothing surfaced.
     var undecodableLiveAudioStreamIndices: Set<Int32> = []
+    var liveAudioWish = LiveAudioWish()
     /// #65 final rung, storm shape: on a frozen live playlist each stage-2 reload replays the tail,
     /// re-stalls within seconds, and the fresh stall SUPERSEDES the ladder task before its
     /// post-reload rung can run, so the reload cycle alone would loop forever. This gate persists
@@ -5662,6 +5663,8 @@ public final class AetherEngine: ObservableObject {
         softwarePathEscalationBudget = SoftwarePathEscalation.Budget()
         undecodableLiveAudioStreamIndices = Self.undecodableAudioStreamIndicesAcrossLoad(
             undecodableLiveAudioStreamIndices, sessionPreservingReload: sessionPreservingReloadInFlight)
+        let keepsLiveAudioWish = sessionPreservingReloadInFlight
+        if !keepsLiveAudioWish { liveAudioWish = LiveAudioWish() }
         masterFallbackUsed = false
         nativeSubtitleReanchorTask?.cancel()
         nativeSubtitleReanchorTask = nil
@@ -6218,7 +6221,11 @@ public final class AetherEngine: ObservableObject {
             rendersDTSX: options.rendersDTSXObjectAudio,
             defaultIndex: probedDefaultAudioIndex
         ) ?? (probeOpened ? nil : audioSourceStreamIndex)
-        let resolvedInitialAudio = selectedAudio ?? probedDefaultAudioIndex
+        let chosenAudio = selectedAudio ?? probedDefaultAudioIndex
+        liveAudioWish.loaded(silent: probe.silentAudioStreams, chosen: chosenAudio, keepsWish: keepsLiveAudioWish)
+        let resolvedInitialAudio = LiveAudioWish.playable(
+            wanted: chosenAudio, silent: probe.silentAudioStreams, bestStream: probedDefaultAudioIndex,
+            tracks: probedAudioTracks.map { Int32($0.id) })
         activeAudioTrackIndex = resolvedInitialAudio >= 0 ? Int(resolvedInitialAudio) : nil
         // #853: decided here, before the criteria, because inverse telecine changes the rate they ask for.
         let inverseTelecine = try await decideInverseTelecine(
@@ -10029,6 +10036,7 @@ public final class AetherEngine: ObservableObject {
             )
             return
         }
+        if keepsSoundUntilTrackSpeaks(index) { return }
         // AE#1100: a switch the software host serves from its own ring never reads the source again,
         // so the two refusals below, both about reopening it, do not apply.
         let switchesInPlace = softwareHost?.canSwitchLiveAudioInPlace(to: Int32(index)) ?? false

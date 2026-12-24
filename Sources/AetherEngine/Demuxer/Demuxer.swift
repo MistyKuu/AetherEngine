@@ -138,6 +138,14 @@ struct DemuxerOpenProfile: Sendable {
         return copy
     }
 
+    var liveAudioReport: (@Sendable (LiveAudioReport) -> Void)? = nil
+
+    func withLiveAudioReport(_ report: (@Sendable (LiveAudioReport) -> Void)?) -> DemuxerOpenProfile {
+        var copy = self
+        copy.liveAudioReport = report
+        return copy
+    }
+
     func withLiveReopenURL(_ provider: (@Sendable (URL) -> URL?)?) -> DemuxerOpenProfile {
         var copy = self
         copy.liveReopenURL = provider
@@ -1354,7 +1362,7 @@ public final class Demuxer: @unchecked Sendable {
         reportOpenStage(.containerOpened)   // #361
         do {
             declareDiscSubpictureStreams(ctxPtr!)
-            try probeStreams(ctxPtr!)
+            try probeStreams(ctxPtr!, isLive: isLive)
             try refuseEncryptedSamplesWithoutKey(ctxPtr!)
             try refuseKeysThatDoNotDecrypt(ctxPtr!)
         } catch {
@@ -1530,7 +1538,7 @@ public final class Demuxer: @unchecked Sendable {
         attachedPictureStreamsReclassified = count
     }
 
-    private func probeStreams(_ ctx: UnsafeMutablePointer<AVFormatContext>) throws {
+    private func probeStreams(_ ctx: UnsafeMutablePointer<AVFormatContext>, isLive: Bool = false) throws {
         unresolvableAudioStreams = []
         unnamedAttachmentsParked = 0
         // #87: the subtitle side demuxer opts out of find_stream_info. avformat_open_input already
@@ -1551,7 +1559,10 @@ public final class Demuxer: @unchecked Sendable {
         let callStart = DispatchTime.now().uptimeNanoseconds
         interrupt.armHeaderWait(ctx, startedAt: callStart)
         interrupt.armSectionStreamPark(ctx)
+        let followsSilentAudio = isLive && openProfile.liveAudioReport != nil
+        if followsSilentAudio { interrupt.armSilentAudioWait(ctx) }
         let findRet = avformat_find_stream_info(ctx, nil)
+        let endedForSilentAudio = interrupt.disarmSilentAudioWait()
         interrupt.disarmSectionStreamPark()
         let headerWaitReleasedAfter = interrupt.disarmHeaderWait()
         let callReturn = DispatchTime.now().uptimeNanoseconds
@@ -1571,6 +1582,7 @@ public final class Demuxer: @unchecked Sendable {
             throw DemuxerError.streamInfoFailed(code: findRet)
         }
         logStreams(ctx)
+        if followsSilentAudio { watchSilentAudio(ctx, analysisEndedEarly: endedForSilentAudio) }
         armBluRayDolbyVisionLayers(ctx)
         // A cell-folded DVD title is anchored on cell 0's base, which is where the stream starts (the
         // engine's source axis starts there too), so a resume that lands in a later cell can fold at once.
@@ -1586,6 +1598,33 @@ public final class Demuxer: @unchecked Sendable {
                     decryption: openProfile.decryption)
             }
         }
+    }
+
+    private func watchSilentAudio(_ ctx: UnsafeMutablePointer<AVFormatContext>, analysisEndedEarly: Bool) {
+        guard Demuxer.isMPEGTS(ctx) else { return }
+        let silent = SilentAudioWait.silentStreams(in: ctx)
+            .subtracting(unresolvableAudioStreams.map { Int32($0.index) })
+        silentAudioWatch.withLock { $0 = SilentAudioWatch(silent: silent) }
+        if !silent.isEmpty {
+            EngineLog.emit(
+                "[Demuxer] sound tracks announced without a packet so far: \(silent.sorted())"
+                + (analysisEndedEarly ? ", the stream analysis did not wait for them any longer" : ""),
+                category: .demux)
+        }
+        openProfile.liveAudioReport?(.silent(silent))
+    }
+
+    private let silentAudioWatch = OSAllocatedUnfairLock(initialState: SilentAudioWatch())
+
+    var silentAudioStreams: Set<Int32> { silentAudioWatch.withLock { $0.silent } }
+
+    private func consumesFirstPacketOfSilentAudioLocked(_ index: Int32) -> Bool {
+        guard let spoken = silentAudioWatch.withLock({ $0.takeFirstPacket(of: index) }) else { return false }
+        EngineLog.emit("[Demuxer] sound track \(index) sent its first packet", category: .demux)
+        openProfile.liveAudioReport?(.spoke(index))
+        guard spoken.wasDiscarded else { return false }
+        formatContext?.pointee.streams[Int(index)]?.pointee.discard = AVDISCARD_ALL
+        return true
     }
 
     /// What the stream analysis of the current open did, for the `open timings` line and for the still
@@ -3186,6 +3225,8 @@ public final class Demuxer: @unchecked Sendable {
                 // A cell-folded DVD title reads its navigation packs for the cell bases; `readPacketLocked`
                 // absorbs them, so they never reach a caller.
                 stream.pointee.discard = AVDISCARD_DEFAULT
+            } else if silentAudioWatch.withLock({ $0.keepForFirstPacket(i) }) {
+                stream.pointee.discard = AVDISCARD_DEFAULT
             } else if i == pacing {
                 stream.pointee.discard = AVDISCARD_NONKEY
             } else {
@@ -3572,6 +3613,10 @@ public final class Demuxer: @unchecked Sendable {
         if let pkt = packet, av_packet_get_side_data(pkt, AV_PKT_DATA_ENCRYPTION_INFO, nil) != nil {
             trackedPacketFree(&packet)
             throw DemuxerError.encryptedWithoutKey
+        }
+        if let pkt = packet, consumesFirstPacketOfSilentAudioLocked(pkt.pointee.stream_index) {
+            trackedPacketFree(&packet)
+            return try readDemuxedPacketLocked()
         }
         if let pkt = packet { boundTimestampsLocked(pkt) }
         // #407: before anything reads a timestamp off this packet. The PTS on these streams was
@@ -4637,6 +4682,18 @@ private final class DemuxInterrupt: @unchecked Sendable {
         headerWaitReleasedAfter = nil
     }
 
+    private var silentAudioWait: SilentAudioWait?
+
+    func armSilentAudioWait(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
+        guard Demuxer.isMPEGTS(ctx) else { return }
+        silentAudioWait = SilentAudioWait(ctx)
+    }
+
+    func disarmSilentAudioWait() -> Bool {
+        defer { silentAudioWait = nil }
+        return silentAudioWait?.ended ?? false
+    }
+
     private var sectionStreamPark: SectionStreamPark?
 
     func armSectionStreamPark(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
@@ -4722,7 +4779,7 @@ private final class DemuxInterrupt: @unchecked Sendable {
         }
         releaseHeaderWaitIfDue()
         sectionStreamPark?.parkNewStreams()
-        return false
+        return silentAudioWait?.isDue() ?? false
     }
 }
 

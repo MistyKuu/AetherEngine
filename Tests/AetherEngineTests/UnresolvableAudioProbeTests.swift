@@ -241,16 +241,37 @@ enum SyntheticTS {
         var carriesSections = false
     }
 
+    struct Sound {
+        let pid: UInt16
+        let language: String
+        let speaksFrom: Int?
+    }
+
+    private static let soundFrameTicks: Int64 = 2160
+    private static let soundFrame = Data([0xFF, 0xFD, 0x44, 0x00]) + Data(repeating: 0, count: 188)
+
+    private static func soundPackets(_ sound: Sound, accessUnit: Int, cc: inout [UInt16: UInt8]) -> Data {
+        guard let first = sound.speaksFrom, accessUnit >= first else { return Data() }
+        let begin = Int64(accessUnit) * frameTicks
+        let start = (begin + soundFrameTicks - 1) / soundFrameTicks
+        let end = (begin + frameTicks + soundFrameTicks - 1) / soundFrameTicks
+        return (start..<end).reduce(into: Data()) { out, frame in
+            out.append(pes(pid: sound.pid, streamID: 0xC0, payload: soundFrame, pts: frame * soundFrameTicks,
+                           cc: &cc, bounded: true))
+        }
+    }
+
     static func broadcast(accessUnits: Int, audio: AudioShape = .none,
                           subtitle: SubtitleShape = .none, data: DataShape = .none,
-                          extra: ExtraStream? = nil) -> Data {
+                          extra: ExtraStream? = nil, sounds: [Sound] = []) -> Data {
         let au = Data(base64Encoded: h264Base64, options: .ignoreUnknownCharacters) ?? Data()
         var cc: [UInt16: UInt8] = [:]
         var out = Data()
         out.append(psi(pid: 0x0000, cc: &cc, section: patSection()))
         out.append(psi(pid: pmtPID, cc: &cc,
                        section: pmtSection(audio: audio, subtitle: subtitle, data: data == .sparse ? .sparse : .none,
-                                           extraType: extra?.inSecondTable == true ? nil : extra?.type)))
+                                           extraType: extra?.inSecondTable == true ? nil : extra?.type,
+                                           sounds: sounds)))
         let caption = Data(#"<?xml version="1.0" encoding="UTF-8"?><tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="0s" end="2s">.</p></div></body></tt>"#.utf8)
         for i in 0..<accessUnits {
             let pts = Int64(i) * frameTicks
@@ -270,6 +291,7 @@ enum SyntheticTS {
                 out.append(pes(pid: dataPID, streamID: 0xBD, payload: caption, pts: pts, cc: &cc, bounded: true))
             }
             out.append(pes(pid: videoPID, streamID: 0xE0, payload: au, pts: pts, cc: &cc))
+            for sound in sounds { out.append(soundPackets(sound, accessUnit: i, cc: &cc)) }
             guard audio != .none else { continue }
             out.append(pes(pid: audioPID, streamID: 0xBD,
                            payload: Data(repeating: 0xA4, count: 160), pts: pts, cc: &cc))
@@ -288,7 +310,7 @@ enum SyntheticTS {
     }
 
     private static func pmtSection(audio: AudioShape, subtitle: SubtitleShape, data: DataShape,
-                                   version: UInt8 = 0, extraType: UInt8? = nil) -> Data {
+                                   version: UInt8 = 0, extraType: UInt8? = nil, sounds: [Sound] = []) -> Data {
         var body = Data([0x00, 0x01])
         body.append(contentsOf: [0xC1 | ((version & 0x1F) << 1), 0x00, 0x00])
         body.append(contentsOf: [UInt8(0xE0 | (videoPID >> 8)), UInt8(videoPID & 0xFF)])
@@ -316,6 +338,10 @@ enum SyntheticTS {
         }
         if data == .sparse {
             body.append(contentsOf: [0x06, UInt8(0xE0 | (dataPID >> 8)), UInt8(dataPID & 0xFF), 0xF0, 0x00])
+        }
+        for sound in sounds {
+            body.append(contentsOf: [0x03, UInt8(0xE0 | (sound.pid >> 8)), UInt8(sound.pid & 0xFF), 0xF0, 0x06, 0x0A, 0x04])
+            body.append(contentsOf: Array(sound.language.utf8.prefix(3)) + [0x00])
         }
         if let extraType {
             body.append(contentsOf: [extraType, UInt8(0xE0 | (extraPID >> 8)), UInt8(extraPID & 0xFF), 0xF0, 0x00])

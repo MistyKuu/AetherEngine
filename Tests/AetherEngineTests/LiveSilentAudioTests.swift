@@ -1,0 +1,198 @@
+import Testing
+import Foundation
+import os
+import AetherLibavutil
+import AetherLibavcodec
+import AetherLibavformat
+@testable import AetherEngine
+
+@Suite("A sound track that is announced but sends nothing does not hold the first picture", .timeLimit(.minutes(5)))
+struct LiveSilentAudioTests {
+
+    private static let spoken = SyntheticTS.Sound(pid: 0x0111, language: "eng", speaksFrom: 0)
+    private static let picturesPerSecond = 25
+
+    private static func late(_ seconds: Int?) -> SyntheticTS.Sound {
+        .init(pid: 0x0112, language: "pol", speaksFrom: seconds.map { $0 * picturesPerSecond })
+    }
+
+    @Test("the wait ends at 1.5 s beside a track that speaks and at 3 s without one")
+    func limits() {
+        let beside: [SilentAudioWait.Track] = [.picture(shown: true), .sound(speaks: true), .sound(speaks: false)]
+        #expect(!SilentAudioWait.ends(tracks: beside, secondsOfPicture: 1.49))
+        #expect(SilentAudioWait.ends(tracks: beside, secondsOfPicture: 1.5))
+        let only: [SilentAudioWait.Track] = [.picture(shown: true), .sound(speaks: false), .other]
+        #expect(!SilentAudioWait.ends(tracks: only, secondsOfPicture: 2.99))
+        #expect(SilentAudioWait.ends(tracks: only, secondsOfPicture: 3.0))
+    }
+
+    @Test("the wait goes on for a picture that has not come, a stream without a name, or sound that all speaks")
+    func whatKeepsTheAnalysisGoing() {
+        #expect(!SilentAudioWait.ends(tracks: [.picture(shown: false), .sound(speaks: false)], secondsOfPicture: 60))
+        #expect(!SilentAudioWait.ends(tracks: [.sound(speaks: false)], secondsOfPicture: 60))
+        #expect(!SilentAudioWait.ends(tracks: [.picture(shown: true), .sound(speaks: false), .unnamed], secondsOfPicture: 60))
+        #expect(!SilentAudioWait.ends(tracks: [.picture(shown: true), .sound(speaks: true)], secondsOfPicture: 60))
+    }
+
+    @Test("a track silent from the start stays in the list while the other one plays")
+    func silentFromTheStart() throws {
+        let opened = try open([Self.spoken, Self.late(nil)])
+        defer { opened.demuxer.close() }
+        #expect(opened.reader.highWaterMark < 1_000_000)
+        #expect(opened.demuxer.audioTrackInfos().count == 2)
+        #expect(opened.demuxer.silentAudioStreams == [2])
+        #expect(opened.demuxer.audioStreamIndex == 1)
+        #expect(opened.reports.all == [.silent([2])])
+        try read(opened.demuxer, pictures: 500)
+        #expect(opened.reports.all == [.silent([2])])
+    }
+
+    @Test("a track that starts 5 s or a minute later is reported once, whether the session reads it or not",
+          arguments: [5, 60], [false, true])
+    func speaksLater(seconds: Int, isRead: Bool) throws {
+        let opened = try open([Self.spoken, Self.late(seconds)])
+        defer { opened.demuxer.close() }
+        #expect(opened.demuxer.silentAudioStreams == [2])
+        opened.demuxer.discardAllStreamsExcept(isRead ? [0, 1, 2] : [0, 1])
+        let seen = try read(opened.demuxer, pictures: (seconds + 4) * Self.picturesPerSecond)
+        #expect(opened.reports.all == [.silent([2]), .spoke(2)])
+        #expect(opened.demuxer.silentAudioStreams.isEmpty)
+        #expect(seen.contains(2) == isRead)
+        let discard = try #require(opened.demuxer.stream(at: 2)?.pointee.discard)
+        #expect(discard == (isRead ? AVDISCARD_DEFAULT : AVDISCARD_ALL))
+    }
+
+    @Test("the only sound track is late: the picture opens and the track is reported when it speaks")
+    func onlyTrackLate() throws {
+        let opened = try open([Self.late(12)])
+        defer { opened.demuxer.close() }
+        #expect(opened.reader.highWaterMark < 1_000_000)
+        #expect(opened.demuxer.audioTrackInfos().count == 1)
+        #expect(opened.demuxer.silentAudioStreams == [1])
+        opened.demuxer.discardAllStreamsExcept([0])
+        try read(opened.demuxer, pictures: 16 * Self.picturesPerSecond)
+        #expect(opened.reports.all == [.silent([1]), .spoke(1)])
+    }
+
+    @Test("a channel whose tracks all speak reports nothing silent")
+    func everythingSpeaks() throws {
+        let opened = try open([Self.spoken, Self.late(0)])
+        defer { opened.demuxer.close() }
+        #expect(opened.reports.all == [.silent([])])
+    }
+
+    @Test("a film whose second track starts late is analysed as before")
+    func filmIsUntouched() throws {
+        let opened = try open([Self.spoken, Self.late(20)], isLive: false)
+        defer { opened.demuxer.close() }
+        #expect(opened.reports.all.isEmpty)
+        #expect(opened.demuxer.silentAudioStreams.isEmpty)
+        #expect(opened.reader.highWaterMark > 1_000_000)
+    }
+
+    @Test("an open that nobody follows is analysed as before")
+    func openWithoutAFollower() throws {
+        let reader = ProbeReachReader(data: SyntheticTS.broadcast(accessUnits: 3000, sounds: [Self.spoken, Self.late(nil)]))
+        let demuxer = Demuxer()
+        try demuxer.open(reader: reader, formatHint: "mpegts", profile: .playback, isLive: true)
+        defer { demuxer.close() }
+        #expect(demuxer.silentAudioStreams.isEmpty)
+        #expect(reader.highWaterMark > 1_000_000)
+    }
+
+    @Test("what plays in place of a silent track")
+    func standIn() {
+        #expect(LiveAudioWish.playable(wanted: 1, silent: [2], bestStream: 1, tracks: [1, 2]) == 1)
+        #expect(LiveAudioWish.playable(wanted: 2, silent: [2], bestStream: 1, tracks: [1, 2]) == 1)
+        #expect(LiveAudioWish.playable(wanted: 2, silent: [2], bestStream: -1, tracks: [1, 2]) == 1)
+        #expect(LiveAudioWish.playable(wanted: 1, silent: [1], bestStream: -1, tracks: [1]) == -1)
+        #expect(LiveAudioWish.playable(wanted: -1, silent: [], bestStream: -1, tracks: []) == -1)
+    }
+
+    @Test("the chosen language is the silent one: it is taken when it speaks")
+    func chosenLanguageIsSilent() {
+        var wish = LiveAudioWish()
+        wish.loaded(silent: [2], chosen: 2, keepsWish: false)
+        #expect(wish.awaited == 2)
+        #expect(wish.switchesTo(spoken: 2))
+        #expect(wish.awaited == nil)
+        #expect(!wish.picked(2))
+    }
+
+    @Test("the only track is silent: it is waited for though nothing could be chosen")
+    func onlyTrackIsAwaited() {
+        var wish = LiveAudioWish()
+        wish.loaded(silent: [1], chosen: -1, keepsWish: false)
+        #expect(wish.switchesTo(spoken: 1))
+    }
+
+    @Test("a silent track nobody wants changes nothing when it speaks")
+    func unwantedTrack() {
+        var wish = LiveAudioWish()
+        wish.loaded(silent: [2], chosen: 1, keepsWish: false)
+        #expect(!wish.switchesTo(spoken: 2))
+        #expect(!wish.picked(2))
+    }
+
+    @Test("a pick of a silent track waits, and a later pick of a speaking one takes the wish back")
+    func pickAndChangeOfMind() {
+        var wish = LiveAudioWish()
+        wish.loaded(silent: [2], chosen: 1, keepsWish: false)
+        #expect(wish.picked(2))
+        #expect(!wish.picked(1))
+        #expect(!wish.switchesTo(spoken: 2))
+    }
+
+    @Test("a rebuild that plays the stand-in keeps the wish")
+    func rebuildKeepsTheWish() {
+        var wish = LiveAudioWish()
+        wish.loaded(silent: [2], chosen: 2, keepsWish: false)
+        wish.loaded(silent: [2], chosen: 1, keepsWish: true)
+        #expect(wish.awaited == 2)
+        wish.opened(silent: [])
+        #expect(wish.awaited == nil)
+    }
+
+    @Test("a track that keeps falling silent is followed three times, not for ever")
+    func switchesAreBounded() {
+        var wish = LiveAudioWish()
+        wish.loaded(silent: [2], chosen: 2, keepsWish: false)
+        for _ in 0..<3 {
+            #expect(wish.switchesTo(spoken: 2))
+            wish.opened(silent: [2])
+        }
+        #expect(!wish.switchesTo(spoken: 2))
+    }
+
+    private final class Reports: Sendable {
+        private let received = OSAllocatedUnfairLock(initialState: [LiveAudioReport]())
+        var all: [LiveAudioReport] { received.withLock { $0 } }
+        func add(_ report: LiveAudioReport) { received.withLock { $0.append(report) } }
+    }
+
+    private func open(_ sounds: [SyntheticTS.Sound], isLive: Bool = true) throws
+        -> (demuxer: Demuxer, reader: ProbeReachReader, reports: Reports) {
+        let ts = SyntheticTS.broadcast(accessUnits: 3000, sounds: sounds)
+        #expect(ts.count > 4_000_000)
+        let reader = ProbeReachReader(data: ts)
+        let reports = Reports()
+        let demuxer = Demuxer()
+        try demuxer.open(reader: reader, formatHint: "mpegts",
+                         profile: DemuxerOpenProfile.playback.withLiveAudioReport { reports.add($0) }, isLive: isLive)
+        #expect(demuxer.videoStreamIndex == 0)
+        return (demuxer, reader, reports)
+    }
+
+    @discardableResult
+    private func read(_ demuxer: Demuxer, pictures: Int) throws -> Set<Int32> {
+        var seen: Set<Int32> = []
+        var left = pictures
+        while left > 0, let packet = try demuxer.readPacket() {
+            var owned: UnsafeMutablePointer<AVPacket>? = packet
+            seen.insert(packet.pointee.stream_index)
+            if packet.pointee.stream_index == 0 { left -= 1 }
+            trackedPacketFree(&owned)
+        }
+        return seen
+    }
+}

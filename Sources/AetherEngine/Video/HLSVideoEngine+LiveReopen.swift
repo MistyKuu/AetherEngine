@@ -1261,7 +1261,8 @@ extension HLSVideoEngine {
                     }
                     try dem.open(url: reopenURL, extraHeaders: sourceHTTPHeaders,
                                  profile: openProfile.withRequestHeaders(requestHeaders)
-                                    .withLiveReopenURL(liveReopenURL), isLive: true)
+                                    .withLiveReopenURL(liveReopenURL)
+                                    .withLiveAudioReport(liveAudioReport), isLive: true)
                 case .customFactory:
                     // #199: fresh engine-created ingest reader over the same channel; the dead
                     // reader's construction inputs are immutable, so this rejoins at the live edge.
@@ -1274,7 +1275,8 @@ extension HLSVideoEngine {
                         continue
                     }
                     freshReader = vend.reader
-                    try dem.open(reader: vend.reader, formatHint: vend.formatHint, profile: openProfile, isLive: true)
+                    try dem.open(reader: vend.reader, formatHint: vend.formatHint,
+                                 profile: openProfile.withLiveAudioReport(liveAudioReport), isLive: true)
                     // Live reopen reuses the muxed producer layout and never attaches a companion side demuxer.
                     (vend.reader as? LiveIngestSourceInfo)?.companionAudioReader?.close()
                 case .none:
