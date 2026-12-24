@@ -1550,7 +1550,9 @@ public final class Demuxer: @unchecked Sendable {
         let bytesBefore = ctx.pointee.pb?.pointee.bytes_read ?? 0
         let callStart = DispatchTime.now().uptimeNanoseconds
         interrupt.armHeaderWait(ctx, startedAt: callStart)
+        interrupt.armSectionStreamPark(ctx)
         let findRet = avformat_find_stream_info(ctx, nil)
+        interrupt.disarmSectionStreamPark()
         let headerWaitReleasedAfter = interrupt.disarmHeaderWait()
         let callReturn = DispatchTime.now().uptimeNanoseconds
         unparkUnresolvableAudio(ctx, parked)
@@ -4635,6 +4637,19 @@ private final class DemuxInterrupt: @unchecked Sendable {
         headerWaitReleasedAfter = nil
     }
 
+    private var sectionStreamPark: SectionStreamPark?
+
+    func armSectionStreamPark(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
+        guard Demuxer.isMPEGTS(ctx) else { return }
+        sectionStreamPark = SectionStreamPark(ctx)
+        sectionStreamPark?.parkNewStreams()
+    }
+
+    func disarmSectionStreamPark() {
+        sectionStreamPark?.unpark()
+        sectionStreamPark = nil
+    }
+
     /// Returns how far into the pass the wait was released, nil when it never was.
     func disarmHeaderWait() -> UInt64? {
         headerWaitContext = nil
@@ -4706,6 +4721,7 @@ private final class DemuxInterrupt: @unchecked Sendable {
             return true
         }
         releaseHeaderWaitIfDue()
+        sectionStreamPark?.parkNewStreams()
         return false
     }
 }

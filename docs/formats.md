@@ -2201,6 +2201,13 @@ Measured with `aetherctl play --live` against an origin that sends MPEG-2 + AC-3
 
 Measured through `aetherctl play --live` on a live-paced synthetic channel, median of 5: the stream analysis went from 58.7 s (32 MB, three requests, because the reader reconnects at the end of the 30 s fixture and the pass runs on to its 60 s cap) to 2.5 s (1.6 MB, one request), with both tracks. With audio that starts 5 s late it takes 4.9 s, and with a join 3 s into a 10 s GOP 7.6 s, the same as those channels without the silent program.
 
+**Interactive TV in the PMT (AE#1432).** The engine keeps the DSM-CC and carousel streams of a channel out of the stream analysis. Many European broadcasts declare them for HbbTV or MHP, and a receiver or a restreamer passes the PMT through.
+
+- Such a stream (stream_type 0x05, 0x0A to 0x0D, 0x13, 0x14, 0x16 to 0x19) carries sections, never audio or video. The TS demuxer has no codec for it and leaves its type unknown, so `find_stream_info` could never call it resolved and read until its budget ran out.
+- The engine gives it the media type `data` for the duration of the analysis, which needs no parameters, and gives the unknown type back afterwards. It does so for the streams known at open and, before each step of the pass, for those a later PMT adds.
+- An AIT (stream_type 0x05) is a data stream already when its PMT comes first. When one of its packets comes before that PMT, the demuxer has opened the PID as a PES by then and leaves it unknown as well.
+- A user-private stream type (0x80 and above) that FFmpeg cannot name is still waited for, since it may be audio.
+
 **A data track the PMT does not name (AE#1087).** The engine keeps such a track out of the stream analysis, so it no longer holds the video back. ATSC 3.0 channels from an HDHomeRun carry their STPP captions this way, as a private stream (stream_type 0x06) with no descriptor.
 
 - The TS demuxer can only call such a track `bin_data`, and libavformat then tries to identify it from its content. Until that ends, every later packet of every stream waits in a queue behind the track's first packet, the video included.

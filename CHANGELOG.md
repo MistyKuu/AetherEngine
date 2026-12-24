@@ -10,7 +10,11 @@ the public-API contract.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Fixed
+
+- **A channel with interactive TV streams in its PMT starts at once (AE#1432).** A DSM-CC or carousel
+  stream (stream_type 0x0B and the like) has no codec, so the stream analysis waited for it until its
+  budget ran out. It now stays out of the analysis.
 
 ## [7.80.0] - 2026-12-09
 

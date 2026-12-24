@@ -233,17 +233,35 @@ enum SyntheticTS {
     /// version at access unit 300, its first PES at 400, as when captions start mid-broadcast.
     enum DataShape { case none, sparse, addedLater }
 
+    static let extraPID: UInt16 = 0x0140
+
+    struct ExtraStream {
+        let type: UInt8
+        var inSecondTable = false
+        var carriesSections = false
+    }
+
     static func broadcast(accessUnits: Int, audio: AudioShape = .none,
-                          subtitle: SubtitleShape = .none, data: DataShape = .none) -> Data {
+                          subtitle: SubtitleShape = .none, data: DataShape = .none,
+                          extra: ExtraStream? = nil) -> Data {
         let au = Data(base64Encoded: h264Base64, options: .ignoreUnknownCharacters) ?? Data()
         var cc: [UInt16: UInt8] = [:]
         var out = Data()
         out.append(psi(pid: 0x0000, cc: &cc, section: patSection()))
         out.append(psi(pid: pmtPID, cc: &cc,
-                       section: pmtSection(audio: audio, subtitle: subtitle, data: data == .sparse ? .sparse : .none)))
+                       section: pmtSection(audio: audio, subtitle: subtitle, data: data == .sparse ? .sparse : .none,
+                                           extraType: extra?.inSecondTable == true ? nil : extra?.type)))
         let caption = Data(#"<?xml version="1.0" encoding="UTF-8"?><tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="0s" end="2s">.</p></div></body></tt>"#.utf8)
         for i in 0..<accessUnits {
             let pts = Int64(i) * frameTicks
+            if let extra, extra.carriesSections {
+                out.append(psi(pid: extraPID, cc: &cc, section: section(tableID: 0x3B, body: Data(repeating: 0, count: 64))))
+            }
+            if let extra, extra.inSecondTable, i == 0 {
+                out.append(psi(pid: pmtPID, cc: &cc,
+                               section: pmtSection(audio: audio, subtitle: subtitle, data: .none, version: 1,
+                                                   extraType: extra.type)))
+            }
             if data == .addedLater, i == 300 {
                 out.append(psi(pid: pmtPID, cc: &cc,
                                section: pmtSection(audio: audio, subtitle: subtitle, data: .sparse, version: 1)))
@@ -270,7 +288,7 @@ enum SyntheticTS {
     }
 
     private static func pmtSection(audio: AudioShape, subtitle: SubtitleShape, data: DataShape,
-                                   version: UInt8 = 0) -> Data {
+                                   version: UInt8 = 0, extraType: UInt8? = nil) -> Data {
         var body = Data([0x00, 0x01])
         body.append(contentsOf: [0xC1 | ((version & 0x1F) << 1), 0x00, 0x00])
         body.append(contentsOf: [UInt8(0xE0 | (videoPID >> 8)), UInt8(videoPID & 0xFF)])
@@ -298,6 +316,9 @@ enum SyntheticTS {
         }
         if data == .sparse {
             body.append(contentsOf: [0x06, UInt8(0xE0 | (dataPID >> 8)), UInt8(dataPID & 0xFF), 0xF0, 0x00])
+        }
+        if let extraType {
+            body.append(contentsOf: [extraType, UInt8(0xE0 | (extraPID >> 8)), UInt8(extraPID & 0xFF), 0xF0, 0x00])
         }
         return section(tableID: 0x02, body: body)
     }
