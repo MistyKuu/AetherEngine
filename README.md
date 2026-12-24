@@ -1,3 +1,5 @@
+> **This is a modified copy, not the original project.** IPTV Deck ships this branch (`iptv-deck/7.80.0`) until the original repairs [AetherEngine#1432](https://github.com/superuser404notfound/AetherEngine/issues/1432). It is [AetherEngine 7.80.0](https://github.com/superuser404notfound/AetherEngine/tree/7.80.0) with one change, made on 24 December 2026: MPEG-TS streams that carry sections (DSM-CC, carousels) no longer hold the stream analysis at open. The change is in `Sources/AetherEngine/Demuxer/SectionStreamPark.swift` and `Demuxer.swift`. The license is the same as the original's (`LICENSE`). Please report problems with the engine to the original project, and problems with this branch to IPTV Deck (https://iptv-deck.com).
+
 <p align="center">
   <img src=".github/aetherengine-logo.png" alt="AetherEngine" width="180">
 </p>
