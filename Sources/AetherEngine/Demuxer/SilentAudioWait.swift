@@ -60,8 +60,13 @@ struct SilentAudioWait {
 
     static func silentStreams(in context: UnsafeMutablePointer<AVFormatContext>) -> Set<Int32> {
         Set((0..<Int32(context.pointee.nb_streams)).filter { index in
-            context.pointee.streams[Int(index)].map { track(of: $0) == .sound(speaks: false) } ?? false
+            context.pointee.streams[Int(index)].map(isSilentAfterAnalysis) ?? false
         })
+    }
+
+    private static func isSilentAfterAnalysis(_ stream: UnsafeMutablePointer<AVStream>) -> Bool {
+        guard stream.pointee.discard != AVDISCARD_ALL, let codecpar = stream.pointee.codecpar else { return false }
+        return codecpar.pointee.codec_type == AVMEDIA_TYPE_AUDIO && codecpar.pointee.sample_rate <= 0
     }
 
     mutating func isDue() -> Bool {
