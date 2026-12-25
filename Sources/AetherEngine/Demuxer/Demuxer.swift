@@ -1563,6 +1563,7 @@ public final class Demuxer: @unchecked Sendable {
         if followsSilentAudio { interrupt.armSilentAudioWait(ctx) }
         let findRet = avformat_find_stream_info(ctx, nil)
         let endedForSilentAudio = interrupt.disarmSilentAudioWait()
+        if endedForSilentAudio { clearLatchedReadStateLocked(ctx) }
         interrupt.disarmSectionStreamPark()
         let headerWaitReleasedAfter = interrupt.disarmHeaderWait()
         let callReturn = DispatchTime.now().uptimeNanoseconds
