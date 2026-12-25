@@ -905,7 +905,8 @@ public struct LoadOptions: Sendable, Equatable {
     public var liveJoinProfile: LiveJoinProfile = .fastZap
 
     /// HTTP VOD opening budgets. Applied to the initial playback reader and its reopens;
-    /// live, sequential-only sources and disposable frame probes retain their own policies.
+    /// sequential-only sources and disposable frame probes retain their own policies. A live source
+    /// takes `firstByteTimeout` when it is longer than the default of 15 s.
     public var sourceOpenPolicy: SourceOpenPolicy = .init()
 
     /// The longest one detour block fetch waits before the reader reconnects at its offset, for this load's

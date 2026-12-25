@@ -16,6 +16,15 @@ public struct SourceOpenPolicy: Sendable, Equatable {
         self.sizeProbeTimeout = Self.normalized(sizeProbeTimeout, fallback: 25)
     }
 
+    /// How long an opening waits for its first byte. A live source never waits less than the default:
+    /// a restreaming server that has to start the channel first accepts the viewer and stays silent
+    /// until it has, and dropping that connection makes it stop the channel again.
+    func firstByteBudget(isLive: Bool) -> TimeInterval {
+        isLive ? max(Self.shortestLiveFirstByte, firstByteTimeout) : firstByteTimeout
+    }
+
+    static let shortestLiveFirstByte: TimeInterval = 15
+
     private static func normalized(_ value: TimeInterval, fallback: TimeInterval) -> TimeInterval {
         value.isFinite && value > 0 ? min(120, value) : fallback
     }

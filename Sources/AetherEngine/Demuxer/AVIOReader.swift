@@ -1917,7 +1917,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private func awaitFirstPersistentData(timeout: TimeInterval? = nil, phase: String = "first-data") -> Bool {
         winCond.lock()
         let started = DispatchTime.now()
-        let budget = timeout ?? (isLive ? 15 : sourceOpenPolicy.firstByteTimeout)
+        let budget = timeout ?? sourceOpenPolicy.firstByteBudget(isLive: isLive)
         let deadline = Date(timeIntervalSinceNow: budget)
         openAwaitedGeneration = connGeneration
         while window.isEmpty && !connEnded && !isClosed {
