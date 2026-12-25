@@ -6232,7 +6232,9 @@ public final class AetherEngine: ObservableObject {
             defaultIndex: probedDefaultAudioIndex
         ) ?? (probeOpened ? nil : audioSourceStreamIndex)
         let chosenAudio = selectedAudio ?? probedDefaultAudioIndex
-        liveAudioWish.loaded(silent: probe.silentAudioStreams, chosen: chosenAudio, keepsWish: keepsLiveAudioWish)
+        liveAudioWish.loaded(
+            silent: probe.silentAudioStreams, chosen: chosenAudio, asked: selectedAudio != nil,
+            keepsWish: keepsLiveAudioWish)
         let resolvedInitialAudio = LiveAudioWish.playable(
             wanted: chosenAudio, silent: probe.silentAudioStreams, bestStream: probedDefaultAudioIndex,
             tracks: probedAudioTracks.map { Int32($0.id) })

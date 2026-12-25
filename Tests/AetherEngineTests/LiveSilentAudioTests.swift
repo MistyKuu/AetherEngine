@@ -207,7 +207,7 @@ struct LiveSilentAudioTests {
     @Test("the chosen language is the silent one: it is taken when it speaks")
     func chosenLanguageIsSilent() {
         var wish = LiveAudioWish()
-        wish.loaded(silent: [2], chosen: 2, keepsWish: false)
+        wish.loaded(silent: [2], chosen: 2, asked: true, keepsWish: false)
         #expect(wish.awaited == 2)
         let answer1 = wish.switchesTo(spoken: 2, nothingPlays: false)
         #expect(answer1)
@@ -219,7 +219,7 @@ struct LiveSilentAudioTests {
     @Test("the only track is silent: it is taken when it speaks though nothing could be chosen")
     func onlyTrackIsTaken() {
         var wish = LiveAudioWish()
-        wish.loaded(silent: [1], chosen: -1, keepsWish: false)
+        wish.loaded(silent: [1], chosen: -1, asked: true, keepsWish: false)
         let answer3 = wish.switchesTo(spoken: 1, nothingPlays: true)
         #expect(answer3)
     }
@@ -227,7 +227,7 @@ struct LiveSilentAudioTests {
     @Test("a silent track nobody wants changes nothing when it speaks")
     func unwantedTrack() {
         var wish = LiveAudioWish()
-        wish.loaded(silent: [2], chosen: 1, keepsWish: false)
+        wish.loaded(silent: [2], chosen: 1, asked: true, keepsWish: false)
         let answer4 = wish.switchesTo(spoken: 2, nothingPlays: false)
         #expect(!answer4)
         let answer5 = wish.picked(2)
@@ -237,7 +237,7 @@ struct LiveSilentAudioTests {
     @Test("a pick of a silent track waits, and a later pick of a speaking one takes the wish back")
     func pickAndChangeOfMind() {
         var wish = LiveAudioWish()
-        wish.loaded(silent: [2], chosen: 1, keepsWish: false)
+        wish.loaded(silent: [2], chosen: 1, asked: true, keepsWish: false)
         let answer6 = wish.picked(2)
         #expect(answer6)
         let answer7 = wish.picked(1)
@@ -249,8 +249,8 @@ struct LiveSilentAudioTests {
     @Test("a rebuild that plays the stand-in keeps the wish")
     func rebuildKeepsTheWish() {
         var wish = LiveAudioWish()
-        wish.loaded(silent: [2], chosen: 2, keepsWish: false)
-        wish.loaded(silent: [2], chosen: 1, keepsWish: true)
+        wish.loaded(silent: [2], chosen: 2, asked: true, keepsWish: false)
+        wish.loaded(silent: [2], chosen: 1, asked: true, keepsWish: true)
         #expect(wish.awaited == 2)
         wish.opened(silent: [])
         #expect(wish.awaited == nil)
@@ -259,7 +259,7 @@ struct LiveSilentAudioTests {
     @Test("a track that keeps falling silent is followed three times, not for ever")
     func switchesAreBounded() {
         var wish = LiveAudioWish()
-        wish.loaded(silent: [2], chosen: 2, keepsWish: false)
+        wish.loaded(silent: [2], chosen: 2, asked: true, keepsWish: false)
         for _ in 0..<3 {
             let answer9 = wish.switchesTo(spoken: 2, nothingPlays: false)
             #expect(answer9)
@@ -278,7 +278,7 @@ struct LiveSilentAudioTests {
         var wish = LiveAudioWish()
         let silent = Set(tracks.map { Int32($0.id) })
         _ = wish.marked(tracks, silent: silent)
-        wish.loaded(silent: silent, chosen: chosen, keepsWish: false)
+        wish.loaded(silent: silent, chosen: chosen, asked: true, keepsWish: false)
         return wish
     }
 
@@ -309,7 +309,7 @@ struct LiveSilentAudioTests {
         var wish = Self.wish([Self.track(1), Self.track(2, describes: describes, comments: !describes)])
         let standsIn = wish.switchesTo(spoken: 2, nothingPlays: true)
         #expect(standsIn)
-        wish.loaded(silent: [1], chosen: 2, keepsWish: true)
+        wish.loaded(silent: [1], chosen: 2, asked: true, keepsWish: true)
         let givesWay = wish.switchesTo(spoken: 1, nothingPlays: false)
         #expect(givesWay)
         #expect(wish.standIn == nil)
@@ -343,6 +343,44 @@ struct LiveSilentAudioTests {
         wish.opened(silent: [1, 2])
         let next = wish.switchesTo(spoken: 2, nothingPlays: true)
         #expect(next)
+    }
+
+    @Test("nothing plays and the picked track is on its way: another one that speaks meanwhile does not take its place",
+          arguments: [true, false])
+    func pickOnItsWayIsNotReplaced(picked: Bool) {
+        var wish = Self.wish([Self.track(1), Self.track(2), Self.track(3)], chosen: picked ? -1 : 1)
+        if picked {
+            let waits = wish.picked(1)
+            #expect(waits)
+        }
+        let takesPicked = wish.switchesTo(spoken: 1, nothingPlays: true)
+        #expect(takesPicked)
+        for other in [2, 3] as [Int32] {
+            let replaces = wish.switchesTo(spoken: other, nothingPlays: true)
+            #expect(!replaces)
+        }
+        #expect(wish.wanted == 1)
+        #expect(wish.standIn == nil)
+    }
+
+    @Test("a description that speaks from the start gives way when nobody asked for it",
+          arguments: [(true, false), (false, false), (true, true)])
+    func startingAsideGivesWay(describes: Bool, asked: Bool) {
+        let tracks = [Self.track(1), Self.track(2, describes: describes, comments: !describes)]
+        var wish = LiveAudioWish()
+        _ = wish.marked(tracks, silent: [1])
+        wish.loaded(silent: [1], chosen: 2, asked: asked, keepsWish: false)
+        let givesWay = wish.switchesTo(spoken: 1, nothingPlays: false)
+        #expect(givesWay == !asked)
+    }
+
+    @Test("an ordinary track that speaks from the start stays, asked for or not", arguments: [true, false])
+    func startingOrdinaryStays(asked: Bool) {
+        var wish = LiveAudioWish()
+        _ = wish.marked([Self.track(1), Self.track(2)], silent: [1])
+        wish.loaded(silent: [1], chosen: 2, asked: asked, keepsWish: false)
+        let leaves = wish.switchesTo(spoken: 1, nothingPlays: false)
+        #expect(!leaves)
     }
 
     @Test("a track silent at the start is marked, and stays marked when the session is rebuilt")

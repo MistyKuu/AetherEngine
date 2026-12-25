@@ -32,10 +32,14 @@ struct LiveAudioWish: Equatable, Sendable {
         silent = streams
     }
 
-    mutating func loaded(silent streams: Set<Int32>, chosen: Int32, keepsWish: Bool) {
+    /// `asked`: the host named the track or it is in a preferred language. A description or a commentary the
+    /// session took on its own is nobody's wish, it stands in for an ordinary track that is still silent.
+    mutating func loaded(silent streams: Set<Int32>, chosen: Int32, asked: Bool, keepsWish: Bool) {
         silent = streams
         guard !keepsWish || wanted == nil else { return }
-        wanted = chosen >= 0 ? chosen : nil
+        let standsIn = !asked && asides.contains(chosen)
+        wanted = chosen >= 0 && !standsIn ? chosen : nil
+        if standsIn { standIn = chosen }
     }
 
     mutating func picked(_ index: Int32) -> Bool {
@@ -52,7 +56,7 @@ struct LiveAudioWish: Equatable, Sendable {
         if wasAwaited || relievesAnAside(index) {
             wanted = index
             standIn = nil
-        } else if nothingPlays, standIn.map(silent.contains) ?? true {
+        } else if nothingPlays, wanted == nil || awaited != nil, standIn.map(silent.contains) ?? true {
             standIn = index
         } else {
             return false
