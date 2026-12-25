@@ -1424,9 +1424,9 @@ extension AetherEngine {
                 await self.escalateToSoftwarePath(request, expectedGeneration: generation)
             }
         }
+        session.liveAudioReport = liveAudioReporter(isLive: loadedOptions.isLive)
         // AE#641: the live bridge decoded nothing, so the served media carries an audio track that
         // will never be filled and AVPlayer waits on it forever. The session is rebuilt video-only.
-        session.liveAudioReport = liveAudioReporter(isLive: loadedOptions.isLive)
         session.onLiveAudioDecodesNothing = { [weak self, weak session] streamIndex, summary in
             Task { @MainActor in
                 guard let self, let session, self.nativeVideoSession === session else { return }
