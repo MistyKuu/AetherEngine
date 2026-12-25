@@ -27,6 +27,13 @@ struct SourceOpenPolicyTests {
         #expect(SourceOpenPolicy(firstByteTimeout: 5).firstByteBudget(isLive: false) == 5)
     }
 
+    @Test func aLiveReopenWaitsTheDefaultHoweverLongTheFirstOpenMay() {
+        let session = HLSVideoEngine(url: URL(string: "http://127.0.0.1:9/live.ts")!,
+                                     sourceOpenPolicy: .init(firstByteTimeout: 45, sizeProbeTimeout: 8))
+        #expect(session.openProfile.sourceOpenPolicy.firstByteBudget(isLive: true) == 45)
+        #expect(session.liveReopenProfile.sourceOpenPolicy == .init(firstByteTimeout: 15, sizeProbeTimeout: 8))
+    }
+
     @Test(.timeLimit(.minutes(3)))
     func aLiveOpenKeepsItsOneConnectionThroughASilenceLongerThanTheStallThreshold() throws {
         let serverMaybe = ThrottledOriginServer(totalSize: 4 << 20, firstByteDelayUs: { _ in 17_000_000 })

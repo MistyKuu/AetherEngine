@@ -1235,6 +1235,14 @@ extension HLSVideoEngine {
         }
     }
 
+    /// How a live URL is opened again after its connection was lost.
+    var liveReopenProfile: DemuxerOpenProfile {
+        openProfile.withRequestHeaders(requestHeaders)
+            .withLiveReopenURL(liveReopenURL)
+            .withSourceOpenPolicy(openProfile.sourceOpenPolicy.forLiveReopen)
+            .withLiveAudioReport(liveAudioReport)
+    }
+
     private func performLiveReopen(failedProducer: HLSSegmentProducer) async {
         guard retireLiveSourceConnection(failedProducer: failedProducer) else { return }
         let transport = activeLiveReopenTransport
@@ -1260,9 +1268,7 @@ extension HLSVideoEngine {
                                        category: .session)
                     }
                     try dem.open(url: reopenURL, extraHeaders: sourceHTTPHeaders,
-                                 profile: openProfile.withRequestHeaders(requestHeaders)
-                                    .withLiveReopenURL(liveReopenURL)
-                                    .withLiveAudioReport(liveAudioReport), isLive: true)
+                                 profile: liveReopenProfile, isLive: true)
                 case .customFactory:
                     // #199: fresh engine-created ingest reader over the same channel; the dead
                     // reader's construction inputs are immutable, so this rejoins at the live edge.

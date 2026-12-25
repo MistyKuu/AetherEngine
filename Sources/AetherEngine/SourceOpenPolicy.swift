@@ -25,6 +25,12 @@ public struct SourceOpenPolicy: Sendable, Equatable {
 
     static let shortestLiveFirstByte: TimeInterval = 15
 
+    /// The policy of a live reopen. The long first-byte wait is for a channel the server still has to start;
+    /// one that already played gets the next attempt after the default wait.
+    var forLiveReopen: SourceOpenPolicy {
+        SourceOpenPolicy(firstByteTimeout: Self.shortestLiveFirstByte, sizeProbeTimeout: sizeProbeTimeout)
+    }
+
     private static func normalized(_ value: TimeInterval, fallback: TimeInterval) -> TimeInterval {
         value.isFinite && value > 0 ? min(120, value) : fallback
     }

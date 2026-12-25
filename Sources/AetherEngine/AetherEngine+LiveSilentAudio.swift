@@ -42,8 +42,10 @@ struct LiveAudioWish: Equatable, Sendable {
 
 extension AetherEngine {
 
+    /// Nil where nobody could act on a track that speaks later: switching to it rebuilds the session on its
+    /// URL, and a custom source (the live HLS ingest) has none. Its analysis waits for a silent track as ever.
     func liveAudioReporter(isLive: Bool) -> (@Sendable (LiveAudioReport) -> Void)? {
-        guard isLive else { return nil }
+        guard isLive, !isCustomSource else { return nil }
         let generation = loadGeneration
         return { [weak self] report in
             Task { @MainActor in

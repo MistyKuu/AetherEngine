@@ -132,6 +132,25 @@ struct LiveSilentAudioTests {
         #expect(reader.highWaterMark > 1_000_000)
     }
 
+    @Test("a channel read through a custom source keeps waiting: its only track starts 5 s later and plays")
+    @MainActor
+    func customSourceWaitsForItsSound() async throws {
+        let engine = try AetherEngine()
+        defer { engine.stop() }
+        #expect(engine.liveAudioReporter(isLive: true) != nil)
+        #expect(engine.liveAudioReporter(isLive: false) == nil)
+        let reader = ProbeReachReader(data: SyntheticTS.broadcast(accessUnits: 3000, sounds: [Self.late(5)]))
+        var options = LoadOptions()
+        options.isLive = true
+        options.preferredDecodePath = .software
+        options.suppressDisplayCriteria = true
+        _ = try await engine.load(source: .custom(reader, formatHint: "mpegts"), options: options)
+        engine.pause()
+        #expect(engine.liveAudioReporter(isLive: true) == nil)
+        #expect(engine.audioTracks.map(\.id) == [1])
+        #expect(engine.activeAudioTrackIndex == 1)
+    }
+
     @Test("what plays in place of a silent track")
     func standIn() {
         #expect(LiveAudioWish.playable(wanted: 1, silent: [2], bestStream: 1, tracks: [1, 2]) == 1)
