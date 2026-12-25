@@ -886,6 +886,12 @@ public final class AetherEngine: ObservableObject {
     /// source declares nothing and on the probe-free remote-HLS bypass.
     @Published public internal(set) var sourceVideoStereoLayout: VideoStereoLayout? = nil
 
+    /// The clockwise quarter turn (90, 180 or 270) the source declares in its display matrix, read at load.
+    /// The engine draws the coded picture as it is, so a host that wants it upright turns it or plays the
+    /// source elsewhere. nil before load, for an upright or mirrored picture, for any other angle and on the
+    /// probe-free remote-HLS bypass.
+    @Published public internal(set) var sourceVideoTurn: Int? = nil
+
     /// Declared source video bitrate in bits/second (0 when the container declares none). From the video
     /// stream's `codecpar.bit_rate`, or the Matroska `BPS` statistics tag when that is 0 (mkvmerge). Static
     /// container info for Stats-for-Nerds; the live per-second rate lives in `LiveTelemetry`.
@@ -5775,6 +5781,7 @@ public final class AetherEngine: ObservableObject {
         var detectedVideoBitrate: Int64 = 0
         var detectedVideoStreamFormat: VideoStreamFormat? = nil
         var detectedVideoStereoLayout: VideoStereoLayout? = nil
+        var detectedVideoTurn: Int? = nil
         var detectedDVProfile: Bool = false
         // `dolbyVisionHandling = .baseLayerOnly` resolved against this source: the two halves the
         // format clamp, the criteria request and the software-path guard below all read.
@@ -5982,6 +5989,7 @@ public final class AetherEngine: ObservableObject {
                 detectedVideoStereoLayout = VideoStereoLayout.resolve(
                     multilayer: (stream.pointee.disposition & AV_DISPOSITION_MULTILAYER) != 0,
                     containerStereo: StereoVideoSignal.containerStereo(stream.pointee.codecpar))
+                detectedVideoTurn = VideoTurnSignal.quarterTurn(stream.pointee.codecpar)
             }
             probedAudioTracks = probe.audioTrackInfos()
             probedSubtitleTracks = probe.subtitleTrackInfos()
@@ -6162,6 +6170,7 @@ public final class AetherEngine: ObservableObject {
         sourceVideoBitrate = detectedVideoBitrate
         sourceVideoStreamFormat = detectedVideoStreamFormat
         sourceVideoStereoLayout = detectedVideoStereoLayout
+        sourceVideoTurn = detectedVideoTurn
         sourceVideoCodecName = detectedCodecID == AV_CODEC_ID_NONE
             ? nil
             : avcodec_get_name(detectedCodecID).map { String(cString: $0) }
@@ -8725,6 +8734,7 @@ public final class AetherEngine: ObservableObject {
         sourceVideoBitrate = 0
         sourceVideoStreamFormat = nil
         sourceVideoStereoLayout = nil
+        sourceVideoTurn = nil
         decodedVideoFormat = nil
         sourceVideoCodecName = nil
         sourceContainerFormat = nil
