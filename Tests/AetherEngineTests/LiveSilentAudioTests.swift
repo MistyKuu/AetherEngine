@@ -11,6 +11,7 @@ struct LiveSilentAudioTests {
 
     private static let spoken = SyntheticTS.Sound(pid: 0x0111, language: "eng", speaksFrom: 0)
     private static let picturesPerSecond = 25
+    private static let packetsPerPicture = 2
 
     private static func late(_ seconds: Int?) -> SyntheticTS.Sound {
         .init(pid: 0x0112, language: "pol", speaksFrom: seconds.map { $0 * picturesPerSecond })
@@ -227,14 +228,14 @@ struct LiveSilentAudioTests {
     @discardableResult
     private func read(_ demuxer: Demuxer, pictures: Int) throws -> Set<Int32> {
         var seen: Set<Int32> = []
-        var left = pictures
+        var left = pictures * Self.packetsPerPicture
         while left > 0, let packet = try demuxer.readPacket() {
             var owned: UnsafeMutablePointer<AVPacket>? = packet
             seen.insert(packet.pointee.stream_index)
             if packet.pointee.stream_index == 0 { left -= 1 }
             trackedPacketFree(&owned)
         }
-        #expect(left == 0, "the reader ended \(left) pictures early")
+        #expect(left == 0, "the reader ended \(left) packets early")
         return seen
     }
 }
