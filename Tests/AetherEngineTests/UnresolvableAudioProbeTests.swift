@@ -245,18 +245,29 @@ enum SyntheticTS {
         let pid: UInt16
         let language: String
         let speaksFrom: Int?
+        var format: Format = .mpeg
+
+        /// `.ac3UnderSectionType` is AC-3 a broadcaster declares with stream type 0x0B, a type of
+        /// sections, and names with the DVB AC-3 descriptor.
+        enum Format { case mpeg, ac3UnderSectionType }
     }
 
-    private static let soundFrameTicks: Int64 = 2160
-    private static let soundFrame = Data([0xFF, 0xFD, 0x44, 0x00]) + Data(repeating: 0, count: 188)
+    private static let mpegFrame = Data([0xFF, 0xFD, 0x44, 0x00]) + Data(repeating: 0, count: 188)
+    /// A silent mono frame of 1536 samples at 48 kHz and 32 kbit/s.
+    private static let ac3Frame = Data(base64Encoded: """
+    C3eWuQBAL4QpA/51fPnz58+fPnz58+fPnz58+fPnz4y/upAAADa1rWta1rWta1qUAAAA2ta1rWta1rWtalAAAANrWta1rWta1rWpQAAADa1rWta1rWta1\
+    qUAAAA2ta1rWta1rWtalAAAANrWta1rWta1rWpAAAAAAAAAAAAAsrA=
+    """) ?? Data()
 
     private static func soundPackets(_ sound: Sound, accessUnit: Int, cc: inout [UInt16: UInt8]) -> Data {
         guard let first = sound.speaksFrom, accessUnit >= first else { return Data() }
+        let ac3 = sound.format == .ac3UnderSectionType
+        let ticks: Int64 = ac3 ? 2880 : 2160
         let begin = Int64(accessUnit) * frameTicks
-        let start = (begin + soundFrameTicks - 1) / soundFrameTicks
-        let end = (begin + frameTicks + soundFrameTicks - 1) / soundFrameTicks
+        let start = (begin + ticks - 1) / ticks
+        let end = (begin + frameTicks + ticks - 1) / ticks
         return (start..<end).reduce(into: Data()) { out, frame in
-            out.append(pes(pid: sound.pid, streamID: 0xC0, payload: soundFrame, pts: frame * soundFrameTicks,
+            out.append(pes(pid: sound.pid, streamID: ac3 ? 0xBD : 0xC0, payload: ac3 ? ac3Frame : mpegFrame, pts: frame * ticks,
                            cc: &cc, bounded: true))
         }
     }
@@ -340,7 +351,10 @@ enum SyntheticTS {
             body.append(contentsOf: [0x06, UInt8(0xE0 | (dataPID >> 8)), UInt8(dataPID & 0xFF), 0xF0, 0x00])
         }
         for sound in sounds {
-            body.append(contentsOf: [0x03, UInt8(0xE0 | (sound.pid >> 8)), UInt8(sound.pid & 0xFF), 0xF0, 0x06, 0x0A, 0x04])
+            let ac3 = sound.format == .ac3UnderSectionType
+            let named: [UInt8] = ac3 ? [0x6A, 0x01, 0x00] : []
+            body.append(contentsOf: [ac3 ? 0x0B : 0x03, UInt8(0xE0 | (sound.pid >> 8)), UInt8(sound.pid & 0xFF),
+                                     0xF0, UInt8(6 + named.count)] + named + [0x0A, 0x04])
             body.append(contentsOf: Array(sound.language.utf8.prefix(3)) + [0x00])
         }
         if let extraType {

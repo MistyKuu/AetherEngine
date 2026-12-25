@@ -74,6 +74,28 @@ struct LiveSilentAudioTests {
         #expect(opened.reports.all == [.silent([1]), .spoke(1)])
     }
 
+    @Test("AC-3 announced under a type of sections is a sound track from the start")
+    func ac3UnderSectionTypeSpeaksAtOnce() throws {
+        let opened = try open([Self.spoken, .init(pid: 0x0112, language: "pol", speaksFrom: 0, format: .ac3UnderSectionType)])
+        defer { opened.demuxer.close() }
+        #expect(opened.demuxer.audioTrackInfos().map(\.codec) == ["mp2", "ac3"])
+        #expect(opened.demuxer.stream(at: 2)?.pointee.codecpar.pointee.sample_rate == 48_000)
+        #expect(opened.reports.all == [.silent([])])
+    }
+
+    @Test("AC-3 announced under a type of sections that starts later is waited for and reported when it speaks")
+    func ac3UnderSectionTypeSpeaksLater() throws {
+        let opened = try open([Self.spoken, .init(pid: 0x0112, language: "pol", speaksFrom: 5 * Self.picturesPerSecond,
+                                                  format: .ac3UnderSectionType)])
+        defer { opened.demuxer.close() }
+        #expect(opened.reader.highWaterMark < 1_000_000)
+        #expect(opened.demuxer.audioTrackInfos().count == 2)
+        #expect(opened.demuxer.silentAudioStreams == [2])
+        opened.demuxer.discardAllStreamsExcept([0, 1])
+        try read(opened.demuxer, pictures: 9 * Self.picturesPerSecond)
+        #expect(opened.reports.all == [.silent([2]), .spoke(2)])
+    }
+
     @Test("a channel whose tracks all speak reports nothing silent")
     func everythingSpeaks() throws {
         let opened = try open([Self.spoken, Self.late(0)])
