@@ -83,19 +83,6 @@ struct LiveSilentAudioTests {
         #expect(opened.reports.all == [.silent([])])
     }
 
-    @Test("AC-3 announced under a type of sections that starts later is waited for and reported when it speaks")
-    func ac3UnderSectionTypeSpeaksLater() throws {
-        let opened = try open([Self.spoken, .init(pid: 0x0112, language: "pol", speaksFrom: 5 * Self.picturesPerSecond,
-                                                  format: .ac3UnderSectionType)])
-        defer { opened.demuxer.close() }
-        #expect(opened.reader.highWaterMark < 1_000_000)
-        #expect(opened.demuxer.audioTrackInfos().count == 2)
-        #expect(opened.demuxer.silentAudioStreams == [2])
-        opened.demuxer.discardAllStreamsExcept([0, 1])
-        try read(opened.demuxer, pictures: 9 * Self.picturesPerSecond)
-        #expect(opened.reports.all == [.silent([2]), .spoke(2)])
-    }
-
     @Test("AC-3 that has only a type of sections is known by its content when it speaks from the start")
     func unnamedAC3UnderSectionTypeSpeaksAtOnce() throws {
         let opened = try open([Self.spoken, .init(pid: 0x0112, language: "pol", speaksFrom: 0,
@@ -105,10 +92,11 @@ struct LiveSilentAudioTests {
         #expect(opened.reports.all == [.silent([])])
     }
 
-    @Test("AC-3 that has only a type of sections and starts later holds nothing and stays out of the list")
-    func unnamedAC3UnderSectionTypeSpeaksLater() throws {
+    @Test("AC-3 under a type of sections that starts later holds nothing and stays out of the list",
+          arguments: [SyntheticTS.Sound.Format.ac3UnderSectionType, .unnamedAC3UnderSectionType])
+    func ac3UnderSectionTypeSpeaksLater(format: SyntheticTS.Sound.Format) throws {
         let opened = try open([Self.spoken, .init(pid: 0x0112, language: "pol", speaksFrom: 5 * Self.picturesPerSecond,
-                                                  format: .unnamedAC3UnderSectionType)])
+                                                  format: format)])
         defer { opened.demuxer.close() }
         #expect(opened.reader.highWaterMark < 1_000_000)
         #expect(opened.demuxer.audioTrackInfos().map(\.codec) == ["mp2"])
