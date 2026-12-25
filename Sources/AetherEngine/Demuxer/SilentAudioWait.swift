@@ -35,6 +35,7 @@ struct SilentAudioWatch: Sendable {
 struct SilentAudioWait {
     static let secondsBesideASpeakingTrack = 1.5
     static let secondsForTheOnlyTrack = 3.0
+    static let latmStreamType: UInt32 = 0x11
 
     enum Track: Equatable, Sendable {
         case picture(shown: Bool)
@@ -56,6 +57,23 @@ struct SilentAudioWait {
               !tracks.contains(.picture(shown: false)), !tracks.contains(.unnamed) else { return false }
         let limit = tracks.contains(.sound(speaks: true)) ? secondsBesideASpeakingTrack : secondsForTheOnlyTrack
         return secondsOfPicture >= limit
+    }
+
+    static func isAnnouncedLATM(streamType: UInt32, codecID: AVCodecID, codecType: AVMediaType) -> Bool {
+        codecType == AVMEDIA_TYPE_UNKNOWN && codecID == AV_CODEC_ID_NONE && streamType == latmStreamType
+    }
+
+    private static func isAnnouncedLATM(_ codecpar: UnsafeMutablePointer<AVCodecParameters>) -> Bool {
+        isAnnouncedLATM(streamType: codecpar.pointee.codec_tag, codecID: codecpar.pointee.codec_id,
+                        codecType: codecpar.pointee.codec_type)
+    }
+
+    static func nameAnnouncedLATM(in context: UnsafeMutablePointer<AVFormatContext>) {
+        for index in 0..<Int(context.pointee.nb_streams) {
+            guard let codecpar = context.pointee.streams[index]?.pointee.codecpar, isAnnouncedLATM(codecpar) else { continue }
+            codecpar.pointee.codec_type = AVMEDIA_TYPE_AUDIO
+            codecpar.pointee.codec_id = AV_CODEC_ID_AAC_LATM
+        }
     }
 
     static func silentStreams(in context: UnsafeMutablePointer<AVFormatContext>) -> Set<Int32> {
@@ -100,7 +118,7 @@ struct SilentAudioWait {
         case AVMEDIA_TYPE_AUDIO:
             return .sound(speaks: stream.pointee.start_time != Int64.min)
         case AVMEDIA_TYPE_UNKNOWN:
-            return .unnamed
+            return isAnnouncedLATM(codecpar) ? .sound(speaks: false) : .unnamed
         default:
             return .other
         }

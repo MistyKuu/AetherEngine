@@ -1603,6 +1603,7 @@ public final class Demuxer: @unchecked Sendable {
 
     private func watchSilentAudio(_ ctx: UnsafeMutablePointer<AVFormatContext>, analysisEndedEarly: Bool) {
         guard Demuxer.isMPEGTS(ctx) else { return }
+        SilentAudioWait.nameAnnouncedLATM(in: ctx)
         let silent = SilentAudioWait.silentStreams(in: ctx)
             .subtracting(unresolvableAudioStreams.map { Int32($0.index) })
         silentAudioWatch.withLock { $0 = SilentAudioWatch(silent: silent) }

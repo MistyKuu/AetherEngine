@@ -249,8 +249,43 @@ enum SyntheticTS {
 
         /// The two AC-3 shapes are declared with stream type 0x0B, a type of sections: one named by
         /// the DVB AC-3 descriptor, one with nothing but its type.
-        enum Format { case mpeg, ac3UnderSectionType, unnamedAC3UnderSectionType }
+        /// `.latm` is AAC in LATM/LOAS (type 0x11), which `mpegts.c` leaves without a type until its first packet.
+        enum Format { case mpeg, latm, ac3UnderSectionType, unnamedAC3UnderSectionType }
+
+        var streamType: UInt8 {
+            switch format {
+            case .mpeg: 0x03
+            case .latm: 0x11
+            case .ac3UnderSectionType, .unnamedAC3UnderSectionType: 0x0B
+            }
+        }
+
+        fileprivate var isAC3: Bool { streamType == 0x0B }
+
+        fileprivate var frame: (data: Data, ticks: Int64) {
+            switch format {
+            case .mpeg: (mpegFrame, 2160)
+            case .latm: (latmFrame, 1920)
+            case .ac3UnderSectionType, .unnamedAC3UnderSectionType: (ac3Frame, 2880)
+            }
+        }
     }
+
+    /// A silent mono AAC-LC frame of 1024 samples at 48 kHz with its configuration in-band.
+    private static let latmFrame: Data = {
+        let silence = "000" + "0000" + "00000000" + "0" + "00" + "0" + "000000" + "0" + "0" + "0" + "0" + "111"
+        let payload = silence.padding(toLength: (silence.count + 7) / 8 * 8, withPad: "0", startingAt: 0)
+        let config = "0" + "0" + "1" + "000000" + "0000" + "000" + "00010" + "0011" + "0001" + "000" + "000" + "11111111" + "0" + "0"
+        let length = String(payload.count / 8, radix: 2)
+        let element = config + String(repeating: "0", count: 8 - length.count) + length + payload
+        var bits = Substring(element.padding(toLength: (element.count + 7) / 8 * 8, withPad: "0", startingAt: 0))
+        var bytes = Data()
+        while !bits.isEmpty {
+            bytes.append(UInt8(bits.prefix(8), radix: 2) ?? 0)
+            bits = bits.dropFirst(8)
+        }
+        return Data([0x56, 0xE0 | UInt8(bytes.count >> 8), UInt8(bytes.count & 0xFF)]) + bytes
+    }()
 
     private static let mpegFrame = Data([0xFF, 0xFD, 0x44, 0x00]) + Data(repeating: 0, count: 188)
     /// A silent mono frame of 1536 samples at 48 kHz and 32 kbit/s.
@@ -261,13 +296,12 @@ enum SyntheticTS {
 
     private static func soundPackets(_ sound: Sound, accessUnit: Int, cc: inout [UInt16: UInt8]) -> Data {
         guard let first = sound.speaksFrom, accessUnit >= first else { return Data() }
-        let ac3 = sound.format != .mpeg
-        let ticks: Int64 = ac3 ? 2880 : 2160
+        let (sample, ticks) = sound.frame
         let begin = Int64(accessUnit) * frameTicks
         let start = (begin + ticks - 1) / ticks
         let end = (begin + frameTicks + ticks - 1) / ticks
         return (start..<end).reduce(into: Data()) { out, frame in
-            out.append(pes(pid: sound.pid, streamID: ac3 ? 0xBD : 0xC0, payload: ac3 ? ac3Frame : mpegFrame, pts: frame * ticks,
+            out.append(pes(pid: sound.pid, streamID: sound.isAC3 ? 0xBD : 0xC0, payload: sample, pts: frame * ticks,
                            cc: &cc, bounded: true))
         }
     }
@@ -351,9 +385,8 @@ enum SyntheticTS {
             body.append(contentsOf: [0x06, UInt8(0xE0 | (dataPID >> 8)), UInt8(dataPID & 0xFF), 0xF0, 0x00])
         }
         for sound in sounds {
-            let ac3 = sound.format != .mpeg
             let named: [UInt8] = sound.format == .ac3UnderSectionType ? [0x6A, 0x01, 0x00] : []
-            body.append(contentsOf: [ac3 ? 0x0B : 0x03, UInt8(0xE0 | (sound.pid >> 8)), UInt8(sound.pid & 0xFF),
+            body.append(contentsOf: [sound.streamType, UInt8(0xE0 | (sound.pid >> 8)), UInt8(sound.pid & 0xFF),
                                      0xF0, UInt8(6 + named.count)] + named + [0x0A, 0x04])
             body.append(contentsOf: Array(sound.language.utf8.prefix(3)) + [0x00])
         }

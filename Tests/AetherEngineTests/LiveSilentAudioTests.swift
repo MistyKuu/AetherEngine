@@ -13,8 +13,8 @@ struct LiveSilentAudioTests {
     private static let picturesPerSecond = 25
     private static let packetsPerPicture = 2
 
-    private static func late(_ seconds: Int?) -> SyntheticTS.Sound {
-        .init(pid: 0x0112, language: "pol", speaksFrom: seconds.map { $0 * picturesPerSecond })
+    private static func late(_ seconds: Int?, format: SyntheticTS.Sound.Format = .mpeg) -> SyntheticTS.Sound {
+        .init(pid: 0x0112, language: "pol", speaksFrom: seconds.map { $0 * picturesPerSecond }, format: format)
     }
 
     @Test("the wait ends at 1.5 s beside a track that speaks and at 3 s without one")
@@ -73,6 +73,50 @@ struct LiveSilentAudioTests {
         opened.demuxer.discardAllStreamsExcept([0])
         try read(opened.demuxer, pictures: 16 * Self.picturesPerSecond)
         #expect(opened.reports.all == [.silent([1]), .spoke(1)])
+    }
+
+    @Test("a LATM track that says nothing is a silent sound track, not a stream without a name",
+          arguments: [SyntheticTS.Sound.Format.mpeg, .latm])
+    func silentLATM(spokenFormat: SyntheticTS.Sound.Format) throws {
+        var spoken = Self.spoken
+        spoken.format = spokenFormat
+        let opened = try open([spoken, Self.late(nil, format: .latm)])
+        defer { opened.demuxer.close() }
+        #expect(opened.reader.highWaterMark < 1_000_000)
+        #expect(opened.demuxer.audioTrackInfos().map(\.codec) == [spokenFormat == .latm ? "aac_latm" : "mp2", "aac_latm"])
+        #expect(opened.demuxer.audioStreamIndex == 1)
+        #expect(opened.reports.all == [.silent([2])])
+    }
+
+    @Test("a LATM track that starts 5 s later is reported when it speaks, beside another track and as the only one",
+          arguments: [true, false])
+    func latmSpeaksLater(beside: Bool) throws {
+        let late = Self.late(5, format: .latm)
+        let opened = try open(beside ? [Self.spoken, late] : [late])
+        defer { opened.demuxer.close() }
+        let index: Int32 = beside ? 2 : 1
+        #expect(opened.reader.highWaterMark < 1_000_000)
+        #expect(opened.demuxer.silentAudioStreams == [index])
+        opened.demuxer.discardAllStreamsExcept(Set(0...index))
+        let seen = try read(opened.demuxer, pictures: 9 * Self.picturesPerSecond)
+        #expect(opened.reports.all == [.silent([index]), .spoke(index)])
+        #expect(seen.contains(index))
+    }
+
+    @Test("a LATM track that speaks from the start is not silent")
+    func latmSpeaksAtOnce() throws {
+        let opened = try open([Self.spoken, Self.late(0, format: .latm)])
+        defer { opened.demuxer.close() }
+        #expect(opened.demuxer.audioTrackInfos().map(\.codec) == ["mp2", "aac_latm"])
+        #expect(opened.reports.all == [.silent([])])
+    }
+
+    @Test("only a stream of the LATM type without a codec counts as announced LATM")
+    func announcedLATM() {
+        #expect(SilentAudioWait.isAnnouncedLATM(streamType: 0x11, codecID: AV_CODEC_ID_NONE, codecType: AVMEDIA_TYPE_UNKNOWN))
+        #expect(!SilentAudioWait.isAnnouncedLATM(streamType: 0x10, codecID: AV_CODEC_ID_NONE, codecType: AVMEDIA_TYPE_UNKNOWN))
+        #expect(!SilentAudioWait.isAnnouncedLATM(streamType: 0x11, codecID: AV_CODEC_ID_AAC_LATM, codecType: AVMEDIA_TYPE_UNKNOWN))
+        #expect(!SilentAudioWait.isAnnouncedLATM(streamType: 0x11, codecID: AV_CODEC_ID_NONE, codecType: AVMEDIA_TYPE_DATA))
     }
 
     @Test("AC-3 announced under a type of sections is a sound track from the start")
