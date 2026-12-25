@@ -157,33 +157,41 @@ struct LiveSilentAudioTests {
         var wish = LiveAudioWish()
         wish.loaded(silent: [2], chosen: 2, keepsWish: false)
         #expect(wish.awaited == 2)
-        #expect(wish.switchesTo(spoken: 2))
+        let answer1 = wish.switchesTo(spoken: 2)
+        #expect(answer1)
         #expect(wish.awaited == nil)
-        #expect(!wish.picked(2))
+        let answer2 = wish.picked(2)
+        #expect(!answer2)
     }
 
     @Test("the only track is silent: it is waited for though nothing could be chosen")
     func onlyTrackIsAwaited() {
         var wish = LiveAudioWish()
         wish.loaded(silent: [1], chosen: -1, keepsWish: false)
-        #expect(wish.switchesTo(spoken: 1))
+        let answer3 = wish.switchesTo(spoken: 1)
+        #expect(answer3)
     }
 
     @Test("a silent track nobody wants changes nothing when it speaks")
     func unwantedTrack() {
         var wish = LiveAudioWish()
         wish.loaded(silent: [2], chosen: 1, keepsWish: false)
-        #expect(!wish.switchesTo(spoken: 2))
-        #expect(!wish.picked(2))
+        let answer4 = wish.switchesTo(spoken: 2)
+        #expect(!answer4)
+        let answer5 = wish.picked(2)
+        #expect(!answer5)
     }
 
     @Test("a pick of a silent track waits, and a later pick of a speaking one takes the wish back")
     func pickAndChangeOfMind() {
         var wish = LiveAudioWish()
         wish.loaded(silent: [2], chosen: 1, keepsWish: false)
-        #expect(wish.picked(2))
-        #expect(!wish.picked(1))
-        #expect(!wish.switchesTo(spoken: 2))
+        let answer6 = wish.picked(2)
+        #expect(answer6)
+        let answer7 = wish.picked(1)
+        #expect(!answer7)
+        let answer8 = wish.switchesTo(spoken: 2)
+        #expect(!answer8)
     }
 
     @Test("a rebuild that plays the stand-in keeps the wish")
@@ -201,10 +209,12 @@ struct LiveSilentAudioTests {
         var wish = LiveAudioWish()
         wish.loaded(silent: [2], chosen: 2, keepsWish: false)
         for _ in 0..<3 {
-            #expect(wish.switchesTo(spoken: 2))
+            let answer9 = wish.switchesTo(spoken: 2)
+            #expect(answer9)
             wish.opened(silent: [2])
         }
-        #expect(!wish.switchesTo(spoken: 2))
+        let answer10 = wish.switchesTo(spoken: 2)
+        #expect(!answer10)
     }
 
     private final class Reports: Sendable {
