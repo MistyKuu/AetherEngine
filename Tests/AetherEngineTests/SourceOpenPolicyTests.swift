@@ -38,6 +38,6 @@ struct SourceOpenPolicyTests {
         let began = Date()
         try reader.open()
         #expect(Date().timeIntervalSince(began) > 16.5)
-        #expect(server.requests.count == 1)
+        #expect(server.requestLog.count == 1)
     }
 }
