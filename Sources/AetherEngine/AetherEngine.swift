@@ -6177,7 +6177,8 @@ public final class AetherEngine: ObservableObject {
         sourceContainerFormat = probeOpened ? probe.containerFormatName : nil
         // AE#1226: only Matroska carries attachments, so any other container is settled once it is known.
         if !Self.isMatroska(containerFormat: sourceContainerFormat) { attachmentReadState = .notApplicable }
-        audioTracks = probedAudioTracks
+        audioTracks = options.isLive
+            ? liveAudioWish.marked(probedAudioTracks, silent: probe.silentAudioStreams) : probedAudioTracks
         ledgerDiscTitleID = probeOpened ? probe.selectedDiscTitleID : nil
         applyConfirmedTrackFlags()
         subtitleTracks = probedSubtitleTracks

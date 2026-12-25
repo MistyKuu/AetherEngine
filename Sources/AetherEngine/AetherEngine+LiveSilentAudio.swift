@@ -5,6 +5,9 @@ struct LiveAudioWish: Equatable, Sendable {
 
     private(set) var wanted: Int32?
     private(set) var silent: Set<Int32> = []
+    private(set) var standIn: Int32?
+    private var startedSilent: Set<Int32> = []
+    private var asides: Set<Int32> = []
     private var switches: [Int32: Int] = [:]
 
     var awaited: Int32? { wanted.flatMap { silent.contains($0) ? $0 : nil } }
@@ -15,6 +18,16 @@ struct LiveAudioWish: Equatable, Sendable {
         return tracks.first { !silent.contains($0) } ?? -1
     }
 
+    mutating func marked(_ tracks: [TrackInfo], silent streams: Set<Int32>) -> [TrackInfo] {
+        startedSilent.formUnion(streams)
+        asides = Set(tracks.filter { $0.isVisualImpaired || $0.isCommentary }.compactMap { Int32(exactly: $0.id) })
+        return tracks.map { track in
+            var marked = track
+            marked.startsSilent = Int32(exactly: track.id).map(startedSilent.contains) ?? false
+            return marked
+        }
+    }
+
     mutating func opened(silent streams: Set<Int32>) {
         silent = streams
     }
@@ -22,21 +35,37 @@ struct LiveAudioWish: Equatable, Sendable {
     mutating func loaded(silent streams: Set<Int32>, chosen: Int32, keepsWish: Bool) {
         silent = streams
         guard !keepsWish || wanted == nil else { return }
-        wanted = chosen >= 0 ? chosen : streams.min()
+        wanted = chosen >= 0 ? chosen : nil
     }
 
     mutating func picked(_ index: Int32) -> Bool {
         wanted = index
+        standIn = nil
         return awaited != nil
     }
 
-    mutating func switchesTo(spoken index: Int32) -> Bool {
+    mutating func switchesTo(spoken index: Int32, nothingPlays: Bool) -> Bool {
         let wasAwaited = awaited == index
         silent.remove(index)
         let done = switches[index, default: 0]
-        guard wasAwaited, done < Self.switchesPerTrack else { return false }
+        guard done < Self.switchesPerTrack else { return false }
+        if wasAwaited || relievesAnAside(index) {
+            wanted = index
+            standIn = nil
+        } else if nothingPlays, standIn.map(silent.contains) ?? true {
+            standIn = index
+        } else {
+            return false
+        }
         switches[index] = done + 1
         return true
+    }
+
+    /// An audio description or a commentary that plays only because nothing else spoke gives way to the first
+    /// ordinary track, unless somebody asked for it.
+    private func relievesAnAside(_ index: Int32) -> Bool {
+        guard let standIn, asides.contains(standIn), !asides.contains(index) else { return false }
+        return wanted == nil || wanted == standIn
     }
 }
 
@@ -60,11 +89,12 @@ extension AetherEngine {
         case .silent(let streams):
             liveAudioWish.opened(silent: streams)
         case .spoke(let index):
-            guard liveAudioWish.switchesTo(spoken: index) else { return }
-            EngineLog.emit("[AetherEngine] the awaited sound track \(index) speaks now, switching to it",
-                           category: .engine)
+            guard liveAudioWish.switchesTo(spoken: index, nothingPlays: activeAudioTrackIndex == nil) else { return }
+            EngineLog.emit("[AetherEngine] sound track \(index) speaks now, switching to it", category: .engine)
             if activeAudioTrackIndex == Int(index) { activeAudioTrackIndex = nil }
+            let wish = liveAudioWish
             selectAudioTrack(index: Int(index))
+            liveAudioWish = wish
         }
     }
 
