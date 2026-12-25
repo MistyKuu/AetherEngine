@@ -234,6 +234,7 @@ struct LiveSilentAudioTests {
             if packet.pointee.stream_index == 0 { left -= 1 }
             trackedPacketFree(&owned)
         }
+        #expect(left == 0, "the reader ended \(left) pictures early")
         return seen
     }
 }
