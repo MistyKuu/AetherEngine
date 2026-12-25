@@ -247,9 +247,9 @@ enum SyntheticTS {
         let speaksFrom: Int?
         var format: Format = .mpeg
 
-        /// `.ac3UnderSectionType` is AC-3 a broadcaster declares with stream type 0x0B, a type of
-        /// sections, and names with the DVB AC-3 descriptor.
-        enum Format { case mpeg, ac3UnderSectionType }
+        /// The two AC-3 shapes are declared with stream type 0x0B, a type of sections: one named by
+        /// the DVB AC-3 descriptor, one with nothing but its type.
+        enum Format { case mpeg, ac3UnderSectionType, unnamedAC3UnderSectionType }
     }
 
     private static let mpegFrame = Data([0xFF, 0xFD, 0x44, 0x00]) + Data(repeating: 0, count: 188)
@@ -261,7 +261,7 @@ enum SyntheticTS {
 
     private static func soundPackets(_ sound: Sound, accessUnit: Int, cc: inout [UInt16: UInt8]) -> Data {
         guard let first = sound.speaksFrom, accessUnit >= first else { return Data() }
-        let ac3 = sound.format == .ac3UnderSectionType
+        let ac3 = sound.format != .mpeg
         let ticks: Int64 = ac3 ? 2880 : 2160
         let begin = Int64(accessUnit) * frameTicks
         let start = (begin + ticks - 1) / ticks
@@ -351,8 +351,8 @@ enum SyntheticTS {
             body.append(contentsOf: [0x06, UInt8(0xE0 | (dataPID >> 8)), UInt8(dataPID & 0xFF), 0xF0, 0x00])
         }
         for sound in sounds {
-            let ac3 = sound.format == .ac3UnderSectionType
-            let named: [UInt8] = ac3 ? [0x6A, 0x01, 0x00] : []
+            let ac3 = sound.format != .mpeg
+            let named: [UInt8] = sound.format == .ac3UnderSectionType ? [0x6A, 0x01, 0x00] : []
             body.append(contentsOf: [ac3 ? 0x0B : 0x03, UInt8(0xE0 | (sound.pid >> 8)), UInt8(sound.pid & 0xFF),
                                      0xF0, UInt8(6 + named.count)] + named + [0x0A, 0x04])
             body.append(contentsOf: Array(sound.language.utf8.prefix(3)) + [0x00])

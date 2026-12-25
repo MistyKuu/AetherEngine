@@ -96,6 +96,27 @@ struct LiveSilentAudioTests {
         #expect(opened.reports.all == [.silent([2]), .spoke(2)])
     }
 
+    @Test("AC-3 that has only a type of sections is known by its content when it speaks from the start")
+    func unnamedAC3UnderSectionTypeSpeaksAtOnce() throws {
+        let opened = try open([Self.spoken, .init(pid: 0x0112, language: "pol", speaksFrom: 0,
+                                                  format: .unnamedAC3UnderSectionType)])
+        defer { opened.demuxer.close() }
+        #expect(opened.demuxer.audioTrackInfos().map(\.codec) == ["mp2", "ac3"])
+        #expect(opened.reports.all == [.silent([])])
+    }
+
+    @Test("AC-3 that has only a type of sections and starts later holds nothing and stays out of the list")
+    func unnamedAC3UnderSectionTypeSpeaksLater() throws {
+        let opened = try open([Self.spoken, .init(pid: 0x0112, language: "pol", speaksFrom: 5 * Self.picturesPerSecond,
+                                                  format: .unnamedAC3UnderSectionType)])
+        defer { opened.demuxer.close() }
+        #expect(opened.reader.highWaterMark < 1_000_000)
+        #expect(opened.demuxer.audioTrackInfos().map(\.codec) == ["mp2"])
+        opened.demuxer.discardAllStreamsExcept([0, 1])
+        try read(opened.demuxer, pictures: 9 * Self.picturesPerSecond)
+        #expect(opened.reports.all == [.silent([])])
+    }
+
     @Test("a channel whose tracks all speak reports nothing silent")
     func everythingSpeaks() throws {
         let opened = try open([Self.spoken, Self.late(0)])
