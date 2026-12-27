@@ -2177,13 +2177,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
         audioMoovPrimeFrame = nil
     }
 
-    /// Pump thread, before a live cut. A program behind a clock step can come without the bound sound. AVPlayer
+    /// Pump thread, before a live cut. A program behind a clock step can come without the bound sound, or with
+    /// AAC in a format that waits for its init. AVPlayer
     /// stands for seconds on segments whose audio track is empty, so the track gets silence until the sound
     /// is back. `dropsOverlap` keeps what then returns behind it.
     private func fillLostSound(_ muxer: MP4SegmentMuxer) {
-        guard audioFollowSeamSinceBound, !sourceAnnouncesDiscontinuities, sideAudioDemuxer == nil,
+        let soundIsGone = audioFollowSeamSinceBound
+            && Double(audioFollowVideoTicksSinceBound) * sourceVideoTbSeconds >= Self.audioFollowSilenceSeconds
+        guard soundIsGone || pendingAACFormat != nil, !sourceAnnouncesDiscontinuities, sideAudioDemuxer == nil,
               let audio = audioConfig, lastAudioSourceDts != Int64.min,
-              Double(audioFollowVideoTicksSinceBound) * sourceVideoTbSeconds >= Self.audioFollowSilenceSeconds,
               muxer.writtenVideoLatestStartPts != Int64.min else { return }
         let audioTb = muxer.muxerAudioTimeBase
         guard audioTb.den > 0, audioTb.num > 0 else { return }
@@ -2212,11 +2214,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
         silenceWrittenTo = end
         guard !loggedLostSoundSilence else { return }
         loggedLostSoundSilence = true
+        let why = soundIsGone ? "the program behind the clock step has no sound" : "the sound waits for its init"
         if case .unavailable(let reason) = outcome {
-            EngineLog.emit("[HLSSegmentProducer] the program has no sound and silence is not available: \(reason)",
+            EngineLog.emit("[HLSSegmentProducer] \(why) and silence is not available: \(reason)",
                            category: .session)
         } else {
-            EngineLog.emit("[HLSSegmentProducer] the program behind the clock step has no sound; silence from "
+            EngineLog.emit("[HLSSegmentProducer] \(why); silence from "
                            + "\(String(format: "%.3f", from))s until it is back", category: .session)
         }
     }
@@ -5317,6 +5320,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             continue
                         }
                         Self.stripADTSHeader(packet)
+                    }
+                    if let covered = silenceWrittenTo, packet.pointee.dts != Int64.min,
+                       Double(packet.pointee.dts) * av_q2d(audio.inputTimeBase) < covered {
+                        continue
                     }
                     let thisAudioSeg: Int = isLive
                         ? liveCurrentSegmentIndex
