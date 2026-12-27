@@ -4518,6 +4518,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         prod.sideReaderLinkGate = sideReaderLinkGate
         prod.playedMediaLedger = playedMediaLedger
         prod.sourceAnnouncesDiscontinuities = liveSourceAnnouncesDiscontinuities
+        prod.playsRepeatedMedia = replayReopens.isSpent(now: ProcessInfo.processInfo.systemUptime)
         prod.onFirstHDR10PlusDetected = { [weak self] in
             self?.notifyHDR10PlusOnce()
         }
@@ -4640,6 +4641,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     var liveRecoveryProducer: HLSSegmentProducer?
     var lastReopenSegmentCount = -1
     static let maxBarrenReopenCycles = 3
+    /// Reopens a repeating source has cost lately. Guarded by `restartLock` on the write side.
+    var replayReopens = ReplayReopenBudget()
     /// Live muxerFailed in-place rebuilds, bounded by progress like the reopen cycles above: new segments
     /// since the last death reset the budget (an hours-long channel legitimately crosses several encoder
     /// restarts, so a session-lifetime gate like the VOD #99 one would be wrong here); consecutive barren

@@ -485,6 +485,7 @@ extension HLSVideoEngine {
         )
         if case .sourceReplay = reason {
             liveRecoveryHasVerifiedReplay = true
+            replayReopens.note(now: ProcessInfo.processInfo.systemUptime)
         }
         barrenReopenCycles = reopenDecision.newBarrenCycles
         lastReopenSegmentCount = segmentsNow
