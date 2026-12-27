@@ -303,6 +303,13 @@ final class SegmentCache: @unchecked Sendable {
         condition.unlock()
     }
 
+    /// The init of the newest segments: the latest version, else the first one.
+    func latestInit() -> Data? {
+        condition.lock()
+        defer { condition.unlock() }
+        return initVersions.last?.data ?? initSegment
+    }
+
     /// Register fresh init at SSAI program switch valid from `fromSegment`. Idempotent on fromSegment.
     func addInitVersion(_ data: Data, fromSegment: Int) {
         condition.lock()

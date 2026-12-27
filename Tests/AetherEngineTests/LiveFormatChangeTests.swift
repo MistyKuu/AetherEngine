@@ -37,12 +37,9 @@ struct LiveFormatChangeTests {
     func gate() {
         var gate = AACFormatGate()
         let current: [UInt8] = [0x11, 0x90], next: [UInt8] = [0x12, 0x10], other: [UInt8] = [0x11, 0xB0]
-        #expect(!gate.confirms(next, from: current))
-        #expect(!gate.confirms(current, from: current))
-        #expect(!gate.confirms(next, from: current))
-        #expect(!gate.confirms(next, from: current))
-        #expect(gate.confirms(next, from: current))
-        #expect(!gate.confirms(other, from: current))
+        var answers: [Bool] = []
+        for incoming in [next, current, next, next, next, other] { answers.append(gate.confirms(incoming, from: current)) }
+        #expect(answers == [false, false, false, false, true, false])
     }
 
     @Test("HEVC parameter sets are taken from the head of a keyframe, and only when complete")

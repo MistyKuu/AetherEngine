@@ -1391,16 +1391,19 @@ extension HLSVideoEngine {
         guard producer === failedProducer, let previous = demuxer else { return false }
         // Compare SOURCE parameters. Saved audio codecpar may describe a bridge's AAC/FLAC
         // output rather than the AC-3/TrueHD source, and TS AAC extradata may be synthesized.
-        let priorVideo = previous.withStream(at: videoStreamIndex) { stream in
-            let codec = stream.pointee.codecpar.pointee
-            return (codec.codec_id, stream.pointee.time_base.num, stream.pointee.time_base.den,
-                    codec.width, codec.height)
+        // The producer follows a new picture size and a new ADTS AAC format in place (`LiveFormatChange`), so on
+        // live MPEG-TS they are not a new layout. The probe of the first program says nothing about this one.
+        let followsFormat = isLiveSession && !previous.isFragmentedMP4Container && !dem.isFragmentedMP4Container
+        func videoSignature(_ source: Demuxer) -> (AVCodecID, Int32, Int32, Int32, Int32)? {
+            source.withStream(at: videoStreamIndex) { stream in
+                let codec = stream.pointee.codecpar.pointee
+                let follows = followsFormat && HLSSegmentProducer.followsPictureChange(stream.pointee.codecpar)
+                return (codec.codec_id, stream.pointee.time_base.num, stream.pointee.time_base.den,
+                        follows ? 0 : codec.width, follows ? 0 : codec.height)
+            }
         }
-        let nextVideo = dem.withStream(at: videoStreamIndex) { stream in
-            let codec = stream.pointee.codecpar.pointee
-            return (codec.codec_id, stream.pointee.time_base.num, stream.pointee.time_base.den,
-                    codec.width, codec.height)
-        }
+        let priorVideo = videoSignature(previous)
+        let nextVideo = videoSignature(dem)
         guard let priorVideo, let nextVideo, priorVideo == nextVideo else { return false }
         // fMP4 carries the parameter sets only in the init section, never in band, and the reopen keeps
         // the saved ones. A live ingest reopen onto a changed init (the ingest ends its stream there)
@@ -1424,6 +1427,7 @@ extension HLSVideoEngine {
                     sr = 48000
                     if ch <= 0 { ch = 2 }
                 }
+                if followsFormat, audio.stripAacAdts { (sr, ch) = (0, 0) }
                 return (codec.codec_id, stream.pointee.time_base.num, stream.pointee.time_base.den, sr, ch)
             }
         }
