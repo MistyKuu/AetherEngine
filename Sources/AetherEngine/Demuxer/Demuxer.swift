@@ -3204,6 +3204,20 @@ public final class Demuxer: @unchecked Sendable {
         return body(stream)
     }
 
+    /// Demux thread. Reads the discarded audio streams in `streams` again, and returns those it changed.
+    func readDiscardedAudio(_ streams: Set<Int32>) -> Set<Int32> {
+        streams.filter { index in
+            guard let stream = stream(at: index), stream.pointee.discard == AVDISCARD_ALL else { return false }
+            stream.pointee.discard = AVDISCARD_DEFAULT
+            return true
+        }
+    }
+
+    /// Demux thread. The way back from `readDiscardedAudio`.
+    func discardAgain(_ streams: Set<Int32>) {
+        for index in streams { stream(at: index)?.pointee.discard = AVDISCARD_ALL }
+    }
+
     /// Sets AVDISCARD_ALL on streams outside `keep`. Without this, matroska reads
     /// cluster blocks for all streams on every video packet and queues unused PGS
     /// bitmaps and audio frames. AVDISCARD_ALL drops before AVPacket alloc, eliminating

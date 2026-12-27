@@ -485,6 +485,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// The source sends sound on a stream the track cannot take. Silence would hide that from the host, which
     /// hands such a channel to another player.
     private var refusedSoundSinceSeam = false
+    /// The other sound streams the source had at the open. They are discarded, so a program behind a clock step
+    /// that keeps only one of them looked like one without sound. They are read from the step until the bound
+    /// stream is back.
+    private var otherAudioAtOpen: Set<Int32> = []
+    private var listensToOtherAudio: Set<Int32> = []
     /// What the current muxer's video track was built from, so a rotation for audio alone rebuilds the
     /// same video track.
     private var currentMuxerVideoSource: (reconstructed: (width: Int32, height: Int32, extradata: [UInt8])?,
@@ -1918,6 +1923,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             var keep: Set<Int32> = [videoStreamIndex]
             if let audio = audio {
                 keep.insert(audio.sourceStreamIndex)
+                if isLive { otherAudioAtOpen = Set(demuxer.audioTrackInfos().map { Int32($0.id) }).subtracting([audio.sourceStreamIndex]) }
             }
             if closedCaptionStreamIndex >= 0 { keep.insert(closedCaptionStreamIndex) }   // #77
             keep.formUnion(subtitleTapStreamIndices)   // Sodalite#32
@@ -2326,6 +2332,22 @@ final class HLSSegmentProducer: @unchecked Sendable {
             && samplingIndex != 15 && channels == ascChannels
     }
 
+    /// How long the bound stream may be silent behind a clock step before sound on another known stream counts as
+    /// where the program's sound is. The two do not cross the step at the same packet, and one can start late.
+    static let otherAudioSilenceSeconds = 3.0
+
+    /// Pump thread. A stream the viewer could have picked and did not is never followed, it may be another
+    /// language. The log line is what the host reads (`AetherLostSound` in the app).
+    private func noteOtherAudio(_ stream: Int32, bound: Int32) {
+        let silentSeconds = Double(audioFollowVideoTicksSinceBound) * sourceVideoTbSeconds
+        guard audioFollowSeamSinceBound, !refusedSoundSinceSeam, silentSeconds >= Self.otherAudioSilenceSeconds else { return }
+        refusedSoundSinceSeam = true
+        EngineLog.emit(
+            "[HLSSegmentProducer] audio on stream \(stream) not followed: the bound track (stream \(bound)) has "
+            + "been silent for \(String(format: "%.1f", silentSeconds))s behind a clock step",
+            category: .session)
+    }
+
     /// Pump thread. Counts a compatible candidate and rebinds the audio track to it when
     /// `audioFollowDecision` says so; an incompatible one is reported once and left foreign.
     private func considerAudioFollow(_ packet: UnsafeMutablePointer<AVPacket>, candidate: Int32, audio: AudioConfig) {
@@ -2400,6 +2422,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
     static func followsPictureChange(_ codecpar: UnsafePointer<AVCodecParameters>) -> Bool {
         let codec = codecpar.pointee.codec_id
         return codec == AV_CODEC_ID_H264 || (codec == AV_CODEC_ID_HEVC && !hasDolbyVisionRecord(codecpar))
+    }
+
+    private func probedH264ParameterSets() -> [UInt8]? {
+        let par = videoConfig.codecpar.pointee
+        guard let extradata = par.extradata, par.extradata_size > 0,
+              let (sps, pps) = H264SPS.extractSPSandPPS(
+                fromAnnexB: UnsafeBufferPointer(start: extradata, count: Int(par.extradata_size))) else { return nil }
+        return H264SPS.annexBExtradata(sps: sps, pps: pps)
     }
 
     private func probedHEVCParameterSets() -> [UInt8]? {
@@ -4211,7 +4241,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
                    pktStreamIdx != videoStreamIndex,
                    pktStreamIdx != audio.sourceStreamIndex,
                    demuxer.isAudioStream(pktStreamIdx) {
-                    considerAudioFollow(packet, candidate: pktStreamIdx, audio: audio)
+                    if otherAudioAtOpen.contains(pktStreamIdx) {
+                        noteOtherAudio(pktStreamIdx, bound: audio.sourceStreamIndex)
+                    } else {
+                        considerAudioFollow(packet, candidate: pktStreamIdx, audio: audio)
+                    }
                 }
 
                 // NOPTS dts repair: matroska reconstructs dts from ReferenceBlock relations; fails on some B-frames.
@@ -4230,6 +4264,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     audioFollowVideoTicksSinceBound = 0
                     audioFollowSeamSinceBound = false
                     audioFollowCandidate = nil
+                    refusedSoundSinceSeam = false
+                    if !listensToOtherAudio.isEmpty {
+                        demuxer.discardAgain(listensToOtherAudio)
+                        listensToOtherAudio = []
+                    }
                 } else if isVideoPkt {
                     let ticks = packet.pointee.duration > 0 ? packet.pointee.duration : videoFallbackDurationPts
                     audioFollowVideoTicksSinceBound = SourceTimestampBounds.sum(audioFollowVideoTicksSinceBound, max(ticks, 0))
@@ -4406,6 +4445,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         noCutWatchdog?.noteVideoSeam()
                         audioFollowSeamSinceBound = true
                         refusedSoundSinceSeam = false
+                        if sideAudioDemuxer == nil, !sourceAnnouncesDiscontinuities {
+                            listensToOtherAudio.formUnion(demuxer.readDiscardedAudio(otherAudioAtOpen))
+                        }
                         lastVideoSourceDts = packet.pointee.dts - 1  // dts-1 so monotonic gate is a no-op for this packet
                         // Re-anchor leading-B-frame gate to the new program (otherwise every reset-timeline packet drops).
                         if packet.pointee.pts != Int64.min {
@@ -4804,13 +4846,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         // #133: probe joined before any SPS (codecpar 0x0). Backfill the first muxer's video
                         // config from the gating IDR's in-band SPS/PPS so avformat_write_header gets real
                         // dimensions instead of failing -22.
+                        // A producer built for a reconnect carries the first program's sets, so they are
+                        // compared as well: its first init has to describe the program it joins.
+                        let probeHasNoSize = videoConfig.codecpar.pointee.width == 0 || videoConfig.codecpar.pointee.height == 0
                         if let joinConfig,
-                           videoConfig.codecpar.pointee.width == 0 || videoConfig.codecpar.pointee.height == 0 {
+                           probeHasNoSize || Self.parameterSetsDiverged(active: probedH264ParameterSets(), incoming: joinConfig.extradata) {
                             pendingJoinVideoConfig = joinConfig
                             EngineLog.emit(
                                 "[HLSSegmentProducer] live join: reconstructed video config "
                                 + "\(joinConfig.width)x\(joinConfig.height) from in-band SPS/PPS "
-                                + "(probe codecpar was 0x0)",
+                                + (probeHasNoSize ? "(probe codecpar was 0x0)" : "(they differ from the probed ones)"),
                                 category: .session
                             )
                         }
