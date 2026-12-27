@@ -181,4 +181,15 @@ struct LiveClockRestartTests {
             audioDts: 3_990_000, videoShift: 8_587_170_205, lastVideoSourceDts: wrap + 3_988_000, videoTimeBase: tb, audioTimeBase: tb,
             toleranceSeconds: HLSSegmentProducer.sharedClockToleranceSeconds(audioStepSeconds: -95_443.7)) == 8_587_170_205 - wrap)
     }
+
+    @Test("a jump of a bridge's timeline is not applied again at the next seam")
+    func bridgeJumpIsAppliedOnce() {
+        // The new program's sound starts 2 s late: the bridge is fed on without a gap and jumps by 2 s.
+        let first = HLSSegmentProducer.bridgeJumpTicks(fedShift: 1_180_000, wantedShift: 1_000_000, leadTicks: 0)
+        #expect(first == 180_000)
+        // The next seam moves picture and sound alike. What it is fed is still 2 s short, and it has jumped those.
+        #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: 5_180_000, wantedShift: 5_000_000, leadTicks: first) == 0)
+        #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: 5_198_000, wantedShift: 5_000_000, leadTicks: first) == 18_000)
+        #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: 5_100_000, wantedShift: 5_000_000, leadTicks: first) < 0)
+    }
 }
