@@ -760,6 +760,7 @@ final class SoftwarePlaybackHost {
         }
         guard !stopRequested, failure == nil else { return "the session is stopping or failed" }
         guard ignoringTheClock || clockArmed else { return "the clock has not started yet" }
+        guard audioStreamIndex >= 0 else { return "the session plays without sound" }
         guard index == liveReferenceAudioStreamIndex || liveAlternateAudioStreams[index] != nil else {
             return "stream \(index) is not one of the audio tracks this session keeps"
         }
@@ -778,6 +779,9 @@ final class SoftwarePlaybackHost {
               let stream = dem.stream(at: index) else { return .unavailable("stream \(index) has no stream entry") }
         let tb = stream.pointee.time_base
         guard tb.den > 0 else { return .unavailable("stream \(index) has no time base") }
+        guard stream.pointee.codecpar.pointee.sample_rate > 0 else {
+            return .unavailable("stream \(index) spoke only after the open, its format is not known")
+        }
         let made: (producer: any SoftwareAudioProducing, route: SoftwareAtmosRoute)
         do {
             made = try await makeAudioProducer(demuxer: dem, streamIndex: index, isLive: true)
@@ -1907,12 +1911,21 @@ final class SoftwarePlaybackHost {
         // live-TS AAC whose codecpar the probe left empty makes av_find_best_stream return -1; the
         // by-type fallback (live-only) is what keeps SW-routed live TS from coming up silent.
         let bestAudioIdx = dem.audioStreamIndex
-        let resolvedAudioIdx = Self.resolveAudioStreamIndex(
+        let chosenAudioIdx = Self.resolveAudioStreamIndex(
             explicit: audioSourceStreamIndex.flatMap { dem.isSelectableAudioStream($0) ? $0 : nil },
             bestStream: bestAudioIdx,
             firstByType: dem.firstAudioStreamIndexByType,
             isLive: isLive
         )
+        let resolvedAudioIdx = LiveAudioWish.playable(
+            wanted: chosenAudioIdx, silent: dem.silentAudioStreams, bestStream: bestAudioIdx,
+            tracks: dem.audioTrackInfos().map { Int32($0.id) })
+        if resolvedAudioIdx != chosenAudioIdx {
+            EngineLog.emit(
+                "[SWHost] audio: stream \(chosenAudioIdx) is silent so far, playing "
+                + (resolvedAudioIdx >= 0 ? "stream \(resolvedAudioIdx)" : "without sound") + " until it speaks",
+                category: .swPlayback)
+        }
         if audioSourceStreamIndex == nil, bestAudioIdx < 0, resolvedAudioIdx >= 0 {
             EngineLog.emit(
                 "[SWHost] audio: av_find_best_stream found no usable audio "
@@ -2270,7 +2283,8 @@ final class SoftwarePlaybackHost {
         // source without audio.
         self.audioDelivery = Self.audioDelivery(resolvedAudioIndex: resolvedAudioIdx,
                                                 decoderOpened: self.audioDecoder != nil,
-                                                sourceCarriesAudio: dem.firstAudioStreamIndexByType >= 0,
+                                                sourceCarriesAudio: resolvedAudioIdx >= 0
+                                                    || (chosenAudioIdx < 0 && dem.firstAudioStreamIndexByType >= 0),
                                                 route: self.audioRoute)
         // #112 rework: capture embedded subtitle stream indices + time bases for the demux
         // loop's subtitle tap dispatch.

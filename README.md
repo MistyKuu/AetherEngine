@@ -1,3 +1,15 @@
+> **This is a modified copy, not the original project.** IPTV Deck ships this branch (`iptv-deck/8.0.0-pre`). It is AetherEngine's `main` at [`010a046b`](https://github.com/superuser404notfound/AetherEngine/tree/010a046b0) (28 December 2026, after 7.87.0) with these changes, made between 24 and 29 December 2026:
+>
+> - an MPEG-TS stream of sections whose packets come before the table no longer holds the stream analysis (`SectionStreamPark.swift`);
+> - a live sound track that is announced but silent does not hold the first picture, and is taken when it speaks (`SilentAudioWait.swift`, `AetherEngine+LiveSilentAudio.swift`);
+> - `sourceVideoTurn` publishes the quarter turn a file declares (`VideoTurnSignal.swift`);
+> - `sourceOpenPolicy.firstByteTimeout` also holds for live sources;
+> - a live program behind a clock step may change its AAC format or its HEVC settings, or have no sound, and a new sound codec on the same stream asks the host for a fresh session (`LiveFormatChange.swift`, `HLSSegmentProducer.swift`);
+> - a live recording keeps one timeline across clock steps (`RecordingTimeline.swift`);
+> - a source that repeats itself is opened again at most three times in five minutes (`ReplayReopenBudget.swift`).
+>
+> The license is the same as the original's (`LICENSE`). Please report problems with the engine to the original project, and problems with this branch to IPTV Deck (https://iptv-deck.com).
+
 <p align="center">
   <img src=".github/aetherengine-logo.png" alt="AetherEngine" width="180">
 </p>

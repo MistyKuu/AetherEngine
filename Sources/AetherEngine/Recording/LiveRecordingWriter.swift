@@ -56,6 +56,8 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
     /// past the stream's last one returns EINVAL. Touched only by `write`, which runs on the drain
     /// queue, so it needs no lock.
     private var lastOutDts: [Int32: Int64] = [:]
+    /// The source's clock may step, the file's must not. Drain queue only, like `lastOutDts`.
+    private var timeline = RecordingTimeline(picture: nil)
     private var repairedDtsCount = 0
     private var droppedPacketCount = 0
     private var consecutiveRejections = 0
@@ -193,6 +195,7 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
                                             outTb: stream.pointee.time_base)
         }
 
+        self.timeline = RecordingTimeline(picture: videoSourceStreamIndex)
         self.ctx = context
         self.queue = LiveRecordingQueue(ceilingBytes: ceilingBytes) { [weak self] item in
             self?.write(item)
@@ -304,6 +307,14 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
         pkt.pointee.duration = item.duration
         if item.isKeyframe { pkt.pointee.flags |= AV_PKT_FLAG_KEY }
         av_packet_rescale_ts(pkt, map.inTb, map.outTb)
+        let stamp = pkt.pointee.dts != Int64.min ? pkt.pointee.dts : pkt.pointee.pts
+        if stamp != Int64.min, map.outTb.num > 0, map.outTb.den > 0 {
+            let tick = av_q2d(map.outTb)
+            guard let offset = timeline.offset(stream: item.sourceStreamIndex, raw: Double(stamp) * tick) else { return }
+            let ticks = Int64((offset / tick).rounded())
+            if pkt.pointee.dts != Int64.min { pkt.pointee.dts += ticks }
+            if pkt.pointee.pts != Int64.min { pkt.pointee.pts += ticks }
+        }
         repairNonMonotonicDts(pkt, outStream: map.out)
 
         let rc = av_interleaved_write_frame(context, pkt)

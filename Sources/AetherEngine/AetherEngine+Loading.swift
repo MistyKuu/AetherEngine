@@ -50,6 +50,7 @@ extension AetherEngine {
             .withRequestHeaders(sessionRequestHeaders)
             .withLiveReopenURL(options.isLive && !isCustomSource ? liveReopenURL : nil)
             .withSourceByteStore(reader == nil ? sourceByteStore : nil)
+            .withLiveAudioReport(liveAudioReporter(isLive: options.isLive))
     }
 
     /// A damaged stretch of the source the session found ahead of the playhead, in source seconds,
@@ -1512,6 +1513,7 @@ extension AetherEngine {
                 await self.escalateToSoftwarePath(request, expectedGeneration: generation)
             }
         }
+        session.liveAudioReport = liveAudioReporter(isLive: loadedOptions.isLive)
         // AE#641: the live bridge decoded nothing, so the served media carries an audio track that
         // will never be filled and AVPlayer waits on it forever. The session is rebuilt video-only.
         session.onLiveAudioDecodesNothing = { [weak self, weak session] streamIndex, summary in
@@ -3842,7 +3844,8 @@ extension AetherEngine {
                 lastRequiresDeinterlaceWarmup = reopenedRequiresDeinterlaceWarmup
                 lastInverseTelecine = reopenedInverseTelecine
                 activeAudioTrackIndex = Self.softwareReloadAudioIndex(
-                    hostIndex: softwareHost?.audioStreamIndex ?? -1, requested: audioStreamIndex)
+                    hostIndex: softwareHost?.audioStreamIndex ?? -1,
+                    requested: audioStreamIndex.flatMap { liveAudioWish.silent.contains($0) ? nil : $0 })
                 activeVideoDecoder = Self.videoDecoderLabel(
                     codecID: preservedVideoCodec,
                     isSoftware: !(softwareHost?.usesHardwareVideoDecoder ?? false)

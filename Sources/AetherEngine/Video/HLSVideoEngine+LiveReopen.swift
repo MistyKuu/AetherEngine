@@ -498,6 +498,7 @@ extension HLSVideoEngine {
         )
         if case .sourceReplay = reason {
             liveRecoveryHasVerifiedReplay = true
+            replayReopens.note(now: ProcessInfo.processInfo.systemUptime)
         }
         barrenReopenCycles = reopenDecision.newBarrenCycles
         lastReopenSegmentCount = segmentsNow
@@ -1299,6 +1300,14 @@ extension HLSVideoEngine {
         }
     }
 
+    /// How a live URL is opened again after its connection was lost.
+    var liveReopenProfile: DemuxerOpenProfile {
+        openProfile.withRequestHeaders(requestHeaders)
+            .withLiveReopenURL(liveReopenURL)
+            .withSourceOpenPolicy(openProfile.sourceOpenPolicy.forLiveReopen)
+            .withLiveAudioReport(liveAudioReport)
+    }
+
     private func performLiveReopen(failedProducer: HLSSegmentProducer) async {
         guard retireLiveSourceConnection(failedProducer: failedProducer) else { return }
         let transport = activeLiveReopenTransport
@@ -1324,8 +1333,7 @@ extension HLSVideoEngine {
                                        category: .session)
                     }
                     try dem.open(url: reopenURL, extraHeaders: sourceHTTPHeaders,
-                                 profile: openProfile.withRequestHeaders(requestHeaders)
-                                    .withLiveReopenURL(liveReopenURL), isLive: true)
+                                 profile: liveReopenProfile, isLive: true)
                 case .customFactory:
                     // #199: fresh engine-created ingest reader over the same channel; the dead
                     // reader's construction inputs are immutable, so this rejoins at the live edge.
@@ -1338,7 +1346,8 @@ extension HLSVideoEngine {
                         continue
                     }
                     freshReader = vend.reader
-                    try dem.open(reader: vend.reader, formatHint: vend.formatHint, profile: openProfile, isLive: true)
+                    try dem.open(reader: vend.reader, formatHint: vend.formatHint,
+                                 profile: openProfile.withLiveAudioReport(liveAudioReport), isLive: true)
                     // Live reopen reuses the muxed producer layout and never attaches a companion side demuxer.
                     (vend.reader as? LiveIngestSourceInfo)?.companionAudioReader?.close()
                 case .none:
@@ -1446,16 +1455,19 @@ extension HLSVideoEngine {
         guard producer === failedProducer, let previous = demuxer else { return false }
         // Compare SOURCE parameters. Saved audio codecpar may describe a bridge's AAC/FLAC
         // output rather than the AC-3/TrueHD source, and TS AAC extradata may be synthesized.
-        let priorVideo = previous.withStream(at: videoStreamIndex) { stream in
-            let codec = stream.pointee.codecpar.pointee
-            return (codec.codec_id, stream.pointee.time_base.num, stream.pointee.time_base.den,
-                    codec.width, codec.height)
+        // The producer follows a new picture size and a new ADTS AAC format in place (`LiveFormatChange`), so on
+        // live MPEG-TS they are not a new layout. The probe of the first program says nothing about this one.
+        let followsFormat = isLiveSession && !previous.isFragmentedMP4Container && !dem.isFragmentedMP4Container
+        func videoSignature(_ source: Demuxer) -> (AVCodecID, Int32, Int32, Int32, Int32)? {
+            source.withStream(at: videoStreamIndex) { stream in
+                let codec = stream.pointee.codecpar.pointee
+                let follows = followsFormat && HLSSegmentProducer.followsPictureChange(stream.pointee.codecpar)
+                return (codec.codec_id, stream.pointee.time_base.num, stream.pointee.time_base.den,
+                        follows ? 0 : codec.width, follows ? 0 : codec.height)
+            }
         }
-        let nextVideo = dem.withStream(at: videoStreamIndex) { stream in
-            let codec = stream.pointee.codecpar.pointee
-            return (codec.codec_id, stream.pointee.time_base.num, stream.pointee.time_base.den,
-                    codec.width, codec.height)
-        }
+        let priorVideo = videoSignature(previous)
+        let nextVideo = videoSignature(dem)
         guard let priorVideo, let nextVideo, priorVideo == nextVideo else { return false }
         // fMP4 carries the parameter sets only in the init section, never in band, and the reopen keeps
         // the saved ones. A live reopen onto a changed init is a new layout unless
@@ -1479,6 +1491,7 @@ extension HLSVideoEngine {
                     sr = 48000
                     if ch <= 0 { ch = 2 }
                 }
+                if followsFormat, audio.stripAacAdts { (sr, ch) = (0, 0) }
                 return (codec.codec_id, stream.pointee.time_base.num, stream.pointee.time_base.den, sr, ch)
             }
         }

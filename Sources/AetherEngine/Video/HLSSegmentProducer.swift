@@ -88,7 +88,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Audio wiring for stream-copy (e.g. EAC3-JOC Atmos) or FLAC bridge (TrueHD/DTS/PCM).
     struct AudioConfig {
-        let codecpar: UnsafePointer<AVCodecParameters>
+        /// `var`: a live source can change the format on the stream it already sends (`LiveFormatChange`).
+        var codecpar: UnsafePointer<AVCodecParameters>
         let timeBase: AVRational
         /// `var` for AE#996: a live SSAI source can move its audio to another PID at an ad seam,
         /// and the producer follows it (`followsAudio(...)`). The format must not change with it.
@@ -516,6 +517,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// primed with a frame in the new layout; without it the session keeps the layout it started on.
     private var pendingAudioLayoutReinit = false
     private var audioLayoutReinitCount = 0
+    /// The same for ADTS AAC, whose header is stripped: the track's AudioSpecificConfig is all that says how
+    /// its frames decode. Frames in the new format wait for the init that describes them, so they are dropped
+    /// until the next cut.
+    private var aacFormatGate = AACFormatGate()
+    private var pendingAACFormat: HLSVideoEngine.OwnedCodecParameters?
+    private var ownedAACFormat: HLSVideoEngine.OwnedCodecParameters?
+    /// Up to where silence stands in for the sound of a program that has none, seconds on the output axis.
+    private var silenceWrittenTo: Double?
+    private var loggedLostSoundSilence = false
     /// What the current muxer's video track was built from, so a rotation for audio alone rebuilds the
     /// same video track.
     private var currentMuxerVideoSource: (reconstructed: ReconstructedVideoConfig?,
@@ -674,6 +684,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var firstSeenAudioSourceDts: Int64 = Int64.min
     /// The keyframes played lately, so a clock restart can be told from a source that repeats itself.
     private var clockRestartCheck = LiveClockRestartCheck()
+    /// A source that repeats itself on every connection is played as it comes once reopening has not helped
+    /// (`ReplayReopenBudget`). Set by the session before `start()`.
+    var playsRepeatedMedia = false
 
     private static let sourceReplayReconnectWindowSeconds: TimeInterval = 30
     private static let sourceReplayStartWindowSeconds: Double = 10
@@ -688,7 +701,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private let videoFallbackDurationPts: Int64
 
     /// Same for stream-copy audio (AC3/EAC3: frame_size/sample_rate; AAC: 1024/sample_rate).
-    private let audioFallbackDurationPts: Int64
+    private var audioFallbackDurationPts: Int64
 
     /// One-packet look-behind; next packet's dts fills pending.duration when per-block duration is missing.
     private var pendingVideoPkt: UnsafeMutablePointer<AVPacket>?
@@ -829,6 +842,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// The track moved off a stream that had not followed the step, so its shift is still the one from before it.
     private var audioOwesClockStep = false
     private var audioPacketsSinceBoundLast = 0
+    private var boundSoundCodec: (stream: Int32, codec: AVCodecID)?
+    private var boundSoundOtherCodecPackets = 0
     /// What the follow decision needs to know of a stream, read once. The language is empty when untagged.
     private var audioFollowTraits: [Int32: (language: String, isDescription: Bool)] = [:]
     /// The audio streams the source had when this producer started. They stay readable beside the bound one.
@@ -1870,7 +1885,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         else { return false }
         switch shape {
         case .rewind:
-            guard let reconnectAt = demuxer.lastUnplannedSourceReconnectAt,
+            guard !playsRepeatedMedia, let reconnectAt = demuxer.lastUnplannedSourceReconnectAt,
                   Date().timeIntervalSince(reconnectAt) < Self.sourceReplayReconnectWindowSeconds
             else { return false }
             EngineLog.emit(
@@ -2252,6 +2267,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             }
             return allocateMuxer(initialSegmentIndex: effectiveIdx, reconstructedVideoConfig: joinConfig)
         }
+        if isLive, let muxer = currentMuxer, effectiveIdx > currentMuxerSegmentIndex { fillLostSound(muxer) }
         // SSAI program switch: new video codec params need a fresh muxer (versioned EXT-X-MAP).
         if pendingVideoProgramSwitch, effectiveIdx > currentMuxerSegmentIndex {
             return rotateMuxerForProgramSwitch(to: effectiveIdx)
@@ -2266,6 +2282,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         if checkShouldStop() { return nil }
         let finishedIdx = currentMuxerSegmentIndex
         finalizeSessionMuxerAndAdopt()
+        applyPendingAACFormat()
         let video = currentMuxerVideoSource
         EngineLog.emit(
             "[HLSSegmentProducer] muxer rotation (audio layout change): seg-\(finishedIdx) finalized on old init, "
@@ -2301,10 +2318,118 @@ final class HLSSegmentProducer: @unchecked Sendable {
         pendingForceCutFlag = true
     }
 
+    /// Pump thread. True while the frame is in a format the current init does not describe. A confirmed change
+    /// asks for a versioned init at the next keyframe.
+    private func awaitsAACFormat(_ packet: UnsafeMutablePointer<AVPacket>, audio: AudioConfig) -> Bool {
+        guard isLive, let data = packet.pointee.data, packet.pointee.size > 0,
+              let extradata = audio.codecpar.pointee.extradata, audio.codecpar.pointee.extradata_size >= 2,
+              let incoming = LiveFormatChange.audioSpecificConfig(
+                adts: UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
+        else { return false }
+        let current = [extradata[0], extradata[1]]
+        let confirmed = aacFormatGate.confirms(incoming, from: current)
+        if incoming == current {
+            pendingAACFormat = nil
+            return false
+        }
+        guard confirmed, pendingAACFormat == nil else { return true }
+        guard let next = LiveFormatChange.codecParameters(audio.codecpar, with: incoming) else { return true }
+        pendingAACFormat = next
+        pendingAudioLayoutReinit = true
+        pendingDiscontinuityFlag = true
+        pendingForceCutFlag = true
+        EngineLog.emit(
+            "[HLSSegmentProducer] AAC format change on the same stream "
+            + "(\(audio.codecpar.pointee.sample_rate) Hz \(audio.codecpar.pointee.ch_layout.nb_channels) ch -> "
+            + "\(next.ptr.pointee.sample_rate) Hz \(next.ptr.pointee.ch_layout.nb_channels) ch); "
+            + "versioned init at the next keyframe",
+            category: .session
+        )
+        return true
+    }
+
+    private func applyPendingAACFormat() {
+        guard let next = pendingAACFormat else { return }
+        pendingAACFormat = nil
+        ownedAACFormat = next
+        audioConfig?.codecpar = UnsafePointer(next.ptr)
+        if let audio = audioConfig, let frame = Self.codecFrameDuration(audio) { audioFallbackDurationPts = frame }
+        audioMoovPrimeFrame = nil
+    }
+
+    /// Pump thread, before a live cut. A program behind a clock step can come without the bound sound, or with
+    /// AAC in a format that waits for its init. AVPlayer
+    /// stands for seconds on segments whose audio track is empty, so the track gets silence until the sound
+    /// is back. `dropsOverlap` keeps what then returns behind it.
+    private func fillLostSound(_ muxer: MP4SegmentMuxer) {
+        // Sound on another stream is no silence: the track moves to that stream, or the pump ends for a fresh open.
+        let soundIsGone = audioBoundBehindClockStep && audioPacketsSinceBoundLast == 0
+            && Double(audioFollowVideoTicksSinceBound) * sourceVideoTbSeconds >= Self.audioFollowSilenceSeconds
+        guard soundIsGone || pendingAACFormat != nil, !sourceAnnouncesDiscontinuities, sideAudioDemuxer == nil,
+              let audio = audioConfig, lastAudioSourceDts != Int64.min,
+              muxer.writtenVideoLatestStartPts != Int64.min else { return }
+        let audioTb = muxer.muxerAudioTimeBase
+        guard audioTb.den > 0, audioTb.num > 0 else { return }
+        let frame = Double(max(videoFallbackDurationPts, 1)) * sourceVideoTbSeconds
+        let videoEnd = Double(muxer.writtenVideoLatestStartPts) * av_q2d(muxer.muxerVideoTimeBase) + frame
+        let written = muxer.writtenAudioEndPts == Int64.min
+            ? nil : Double(muxer.writtenAudioEndPts) * av_q2d(audioTb)
+        let from = max(liveSegmentStartByIndex[currentMuxerSegmentIndex] ?? videoEnd, written ?? 0, silenceWrittenTo ?? 0)
+        guard videoEnd - from >= Self.audioHoleThresholdSeconds, videoEnd - from <= AudioTailPadding.maxFillSeconds else { return }
+        // The look-behind packet belongs in front of the silence, in a segment that is cut already.
+        if let stale = pendingAudioPkt {
+            var pkt: UnsafeMutablePointer<AVPacket>? = stale
+            trackedPacketFree(&pkt)
+            pendingAudioPkt = nil
+        }
+        var end = from
+        let outcome = AudioTailPadding.streamSilence(
+            codecpar: audio.codecpar, startTicks: Int64(from / av_q2d(audioTb)),
+            endTicks: Int64(videoEnd / av_q2d(audioTb)), timeBase: audioTb, write: { silent in
+                end = Double(SourceTimestampBounds.sum(silent.pointee.dts, max(silent.pointee.duration, 0))) * av_q2d(audioTb)
+                silent.pointee.stream_index = muxer.audioOutputStreamIndex
+                _ = muxer.writePacket(silent)
+                var pkt: UnsafeMutablePointer<AVPacket>? = silent
+                trackedPacketFree(&pkt)
+            })
+        silenceWrittenTo = end
+        guard !loggedLostSoundSilence else { return }
+        loggedLostSoundSilence = true
+        let why = soundIsGone ? "the program behind the clock step has no sound" : "the sound waits for its init"
+        if case .unavailable(let reason) = outcome {
+            EngineLog.emit("[HLSSegmentProducer] \(why) and silence is not available: \(reason)",
+                           category: .session)
+        } else {
+            EngineLog.emit("[HLSSegmentProducer] \(why); silence from "
+                           + "\(String(format: "%.3f", from))s until it is back", category: .session)
+        }
+    }
+
+    /// Whether sound that `wantedShift` puts in its place would land on sound (or silence) already written. A
+    /// program whose sound ends after its picture leaves that tail over the next one's start. Moving the new
+    /// sound behind the tail kept it late for the rest of the session, so what the tail covers is dropped.
+    static func dropsOverlap(firstOutput: Double, writtenTo: Double, frame: Double) -> Bool {
+        let overlap = writtenTo - firstOutput
+        return overlap > frame && overlap <= overlapDropLimitSeconds
+    }
+
+    static let overlapDropLimitSeconds = 30.0
+
+    private func coveredByWrittenSound(dts: Int64, wantedShift: Int64, audio: AudioConfig) -> Bool {
+        let tb = av_q2d(audio.sourceTimeBase)
+        let lead = audio.bridge == nil ? 0 : bridgeLeadTicks
+        let last = SourceTimestampBounds.sum(SourceTimestampBounds.difference(lastAudioSourceDts, audioShiftPts), lead)
+        let frame = Double(max(audioFallbackDurationPts, 1)) * tb
+        let writtenTo = max(Double(last) * tb + frame, silenceWrittenTo ?? 0)
+        return Self.dropsOverlap(firstOutput: Double(SourceTimestampBounds.difference(dts, wantedShift)) * tb,
+                                 writtenTo: writtenTo, frame: frame)
+    }
+
     private func rotateMuxerForProgramSwitch(to newIdx: Int) -> MP4SegmentMuxer? {
         if checkShouldStop() { return nil }
         let finishedIdx = currentMuxerSegmentIndex
         finalizeSessionMuxerAndAdopt() // adopts finishedIdx, nils currentMuxer
+        applyPendingAACFormat()
         pendingVideoProgramSwitch = false
         let isAdCreative = pendingReinitIsAdCreative
         pendingReinitIsAdCreative = false
@@ -2383,6 +2508,35 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                   otherAudioPackets: Int) -> Bool {
         boundDelivered && boundBehindClockStep && boundSilentSeconds >= audioLostSilenceSeconds
             && otherAudioPackets >= audioLostPackets
+    }
+
+    /// The kinds of MPEG audio count as one: their stream types do not tell the layers apart.
+    static func soundFamily(_ codec: AVCodecID) -> AVCodecID {
+        [AV_CODEC_ID_MP1, AV_CODEC_ID_MP2].contains(codec) ? AV_CODEC_ID_MP3 : codec
+    }
+
+    /// Pump thread, for a packet of the bound sound stream. True once the source has sent another codec on it for
+    /// about a second. The track, or the bridge in front of it, was made for the codec before and gives no sound
+    /// from there on. An HLS ingest is left alone, an ad ends by itself.
+    private func boundSoundChangedCodec(on stream: Int32) -> Bool {
+        guard isLive, sideAudioDemuxer == nil, !sourceAnnouncesDiscontinuities,
+              let read = demuxer.stream(at: stream)?.pointee.codecpar.pointee.codec_id, read != AV_CODEC_ID_NONE else { return false }
+        let codec = Self.soundFamily(read)
+        guard let bound = boundSoundCodec, bound.stream == stream else {
+            boundSoundCodec = (stream, codec)
+            boundSoundOtherCodecPackets = 0
+            return false
+        }
+        boundSoundOtherCodecPackets = codec == bound.codec ? 0 : boundSoundOtherCodecPackets + 1
+        guard boundSoundOtherCodecPackets >= Self.audioLostPackets else { return false }
+        if boundSoundOtherCodecPackets == Self.audioLostPackets {
+            EngineLog.emit(
+                "[HLSSegmentProducer] bound audio stream \(stream) changed its codec "
+                + "(\(String(cString: avcodec_get_name(bound.codec))) -> \(String(cString: avcodec_get_name(read)))); "
+                + "asking for a fresh open",
+                category: .session)
+        }
+        return true
     }
 
     private func audioFollowTraits(of stream: Int32) -> (language: String, isDescription: Bool) {
@@ -2646,6 +2800,44 @@ final class HLSSegmentProducer: @unchecked Sendable {
         guard let width = Int32(exactly: dim.width), let height = Int32(exactly: dim.height) else { return nil }
         return (AV_CODEC_ID_H264, width, height,
                 H264SPS.annexBExtradata(sps: sps, pps: pps))
+    }
+
+    /// The HEVC counterpart of the same-PID SPS/PPS watch below: the parameter sets of a live Annex-B keyframe,
+    /// when they differ from the ones before. Dolby Vision is left alone, its record describes two layers.
+    private func changedHEVCConfig(_ packet: UnsafeMutablePointer<AVPacket>)
+        -> ReconstructedVideoConfig? {
+        guard isLive, a53CodecKind == .hevc, a53NALFraming == .annexB, !pendingVideoProgramSwitch,
+              (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0, !Self.hasDolbyVisionRecord(videoConfig.codecpar),
+              let data = packet.pointee.data, packet.pointee.size > 0,
+              let incoming = HEVCParameterSets.randomAccessConfig(fromAnnexB: UnsafeBufferPointer(
+                start: data, count: min(Int(packet.pointee.size), LiveFormatChange.parameterSetScanBytes))),
+              let width = Int32(exactly: incoming.width), let height = Int32(exactly: incoming.height)
+        else { return nil }
+        let active = activeMuxerVideoExtradata ?? probedHEVCParameterSets()
+        activeMuxerVideoExtradata = incoming.annexBExtradata
+        guard let active, active != incoming.annexBExtradata else { return nil }
+        return (AV_CODEC_ID_HEVC, width, height, incoming.annexBExtradata)
+    }
+
+    /// Whether a changed picture on this stream is followed with a versioned init. Dolby Vision is not.
+    static func followsPictureChange(_ codecpar: UnsafePointer<AVCodecParameters>) -> Bool {
+        let codec = codecpar.pointee.codec_id
+        return codec == AV_CODEC_ID_H264 || (codec == AV_CODEC_ID_HEVC && !hasDolbyVisionRecord(codecpar))
+    }
+
+    private func probedH264ParameterSets() -> [UInt8]? {
+        let par = videoConfig.codecpar.pointee
+        guard let extradata = par.extradata, par.extradata_size > 0,
+              let (sps, pps) = H264SPS.extractSPSandPPS(
+                fromAnnexB: UnsafeBufferPointer(start: extradata, count: Int(par.extradata_size))) else { return nil }
+        return H264SPS.annexBExtradata(sps: sps, pps: pps)
+    }
+
+    private func probedHEVCParameterSets() -> [UInt8]? {
+        let par = videoConfig.codecpar.pointee
+        guard let extradata = par.extradata, par.extradata_size > 0 else { return nil }
+        return LiveFormatChange.hevcParameterSets(
+            annexB: UnsafeBufferPointer(start: extradata, count: Int(par.extradata_size)))
     }
 
     /// #133: whether the stricter live-join gate engages (withhold the video gate until a decodable IDR
@@ -2997,7 +3189,17 @@ final class HLSSegmentProducer: @unchecked Sendable {
         var adPar: UnsafeMutablePointer<AVCodecParameters>?
         defer { if adPar != nil { avcodec_parameters_free(&adPar) } }
         let videoCodecpar: UnsafePointer<AVCodecParameters>
-        if let reconstructedVideoConfig {
+        let rebuildsHEVC = !isAdCreative && reconstructedVideoConfig?.codec == AV_CODEC_ID_HEVC
+            && videoConfig.codecpar.pointee.codec_id == AV_CODEC_ID_HEVC
+        if let reconstructedVideoConfig, rebuildsHEVC {
+            guard let par = avcodec_parameters_alloc() else { return nil }
+            adPar = par
+            guard avcodec_parameters_copy(par, videoConfig.codecpar) >= 0,
+                  LiveFormatChange.setExtradata(par, reconstructedVideoConfig.extradata) else { return nil }
+            par.pointee.width = reconstructedVideoConfig.width
+            par.pointee.height = reconstructedVideoConfig.height
+            videoCodecpar = UnsafePointer(par)
+        } else if let reconstructedVideoConfig {
             guard let par = avcodec_parameters_alloc() else { return nil }
             par.pointee.codec_type = AVMEDIA_TYPE_VIDEO
             par.pointee.codec_id = reconstructedVideoConfig.codec
@@ -3034,7 +3236,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // parameter-set change is still the same program, so it keeps them (isAdCreative false).
             doviConfig: dropsProgramSignaling ? .keep : videoConfig.doviConfig,
             colorOverride: dropsProgramSignaling ? nil : videoConfig.colorOverride,
-            extradataOverride: dropsProgramSignaling ? nil : videoConfig.extradataOverride,
+            extradataOverride: dropsProgramSignaling || rebuildsHEVC ? nil : videoConfig.extradataOverride,
             convertsAnnexBSamples: dropsProgramSignaling ? false : videoConfig.convertsAnnexBSamples,
             nalFramingLatch: dropsProgramSignaling ? nil : videoConfig.nalFramingLatch,
             stereo: dropsProgramSignaling ? nil : videoConfig.stereo,
@@ -3088,6 +3290,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         EngineLog.emit(
                             "[HLSSegmentProducer] versioned init captured for seg-\(initialSegmentIndex) "
                             + "(\(initBytes.count) B, \(reason))",
+                            category: .session
+                        )
+                    } else if !self.initCaptured, self.isLive, self.baseIndex > 0,
+                              let shown = self.cache.latestInit() {
+                        self.initCaptured = true
+                        guard shown != initBytes else { return }
+                        self.cache.addInitVersion(initBytes, fromSegment: initialSegmentIndex)
+                        EngineLog.emit(
+                            "[HLSSegmentProducer] versioned init captured for seg-\(initialSegmentIndex) "
+                            + "(\(initBytes.count) B, reopened in another format)",
                             category: .session
                         )
                     } else if !self.initCaptured {
@@ -4701,6 +4913,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         audioBoundBehindClockStep = false
                         if pktStreamIdx == configuredAudioSourceStreamIndex { chosenAudio.noteStepFollowed() }
                     }
+                    if boundSoundChangedCodec(on: pktStreamIdx), audioLossSpacing.mayAsk() {
+                        exitReason = .audioStreamLost
+                        break readLoop
+                    }
                 } else if isVideoPkt {
                     let ticks = packet.pointee.duration > 0 ? packet.pointee.duration : videoFallbackDurationPts
                     audioFollowVideoTicksSinceBound = SourceTimestampBounds.sum(audioFollowVideoTicksSinceBound, max(ticks, 0))
@@ -4966,6 +5182,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         break readLoop
                     }
                     if isSeam {
+                        if owesStep || abs(jumpTicks) >= thresholdTicks,
+                           let wanted = sharedClockAudioShift(
+                            audioDts: packet.pointee.dts, audio: audio,
+                            audioStepSeconds: owesStep ? nil : Double(jumpTicks) * av_q2d(tb)),
+                           coveredByWrittenSound(dts: packet.pointee.dts, wantedShift: wanted, audio: audio) {
+                            audioOwesClockStep = owesStep
+                            continue
+                        }
                         if !owesStep,
                            isSourceReplay(newDts: packet.pointee.dts,
                                           jumpTicks: jumpTicks,
@@ -5058,8 +5282,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         skipsBridgedOverlap = false
                     } else if let override_ = pendingAudioShiftOverride {
                         // Video rebase arrived after audio rebased independently; correct toward video-derived value.
+                        let shared = sharedClockAudioShift(audioDts: packet.pointee.dts, audio: audio)
+                        if let shared, coveredByWrittenSound(dts: packet.pointee.dts, wantedShift: shared, audio: audio) {
+                            pendingAudioShiftOverride = (override_.seamOutAudioTb, override_.boundarySrcDts, Date())
+                            continue
+                        }
                         pendingAudioShiftOverride = nil
-                        let derivedShift = sharedClockAudioShift(audioDts: packet.pointee.dts, audio: audio)
+                        let derivedShift = shared
                             ?? Self.seamDerivedAudioShift(
                                 audioBoundarySrcDts: override_.boundarySrcDts,
                                 seamOutAudioTb: override_.seamOutAudioTb
@@ -5195,7 +5424,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     lastVideoSourceDts = packet.pointee.dts
                     if isLive, let keyframe = keyframePayload(packet) {
                         // Behind a clock restart: does the source repeat itself?
-                        if clockRestartCheck.repeatsPlayedMedia(keyframe: keyframe) {
+                        if !playsRepeatedMedia, clockRestartCheck.repeatsPlayedMedia(keyframe: keyframe) {
                             logAxisReset(stream: "video", newDts: packet.pointee.dts,
                                          firstSeenDts: firstSeenVideoSourceDts)
                             exitReason = .sourceReplay
@@ -5334,9 +5563,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         // #133: probe joined before any SPS (codecpar 0x0). Backfill the first muxer's video
                         // config from the gating IDR's in-band SPS/PPS so avformat_write_header gets real
                         // dimensions instead of failing -22.
+                        // A producer built for a reconnect carries the first program's sets, so they are
+                        // compared as well: its first init has to describe the program it joins.
+                        let probeHasNoSize = videoConfig.codecpar.pointee.width == 0 || videoConfig.codecpar.pointee.height == 0
                         if let joinConfig,
-                           joinSwitch != nil
-                            || videoConfig.codecpar.pointee.width == 0 || videoConfig.codecpar.pointee.height == 0 {
+                           joinSwitch != nil || probeHasNoSize
+                            || Self.parameterSetsDiverged(active: probedH264ParameterSets(), incoming: joinConfig.extradata) {
                             if let joinSwitch {
                                 EngineLog.emit(
                                     "[HLSSegmentProducer] AE#1269 joined on a codec change: the source now sends "
@@ -5349,7 +5581,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             if joinSwitch == nil { EngineLog.emit(
                                 "[HLSSegmentProducer] live join: reconstructed video config "
                                 + "\(joinConfig.width)x\(joinConfig.height) from in-band SPS/PPS "
-                                + "(probe codecpar was 0x0)",
+                                + (probeHasNoSize ? "(probe codecpar was 0x0)" : "(they differ from the probed ones)"),
                                 category: .session
                             ) }
                         }
@@ -5429,6 +5661,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         // is detected against it. joinConfig is non-nil only in the h264AnnexBJoin scope.
                         if let joinConfig {
                             activeMuxerVideoExtradata = joinConfig.extradata
+                        } else if let incoming = changedHEVCConfig(packet) {
+                            // A reconnect can land in a program the session's first init does not describe.
+                            pendingJoinVideoConfig = incoming
                         }
                     } else {
                         // Drop HEVC RASL leading B-frames: open-GOP CRA emits B-frames with pts before CRA.pts
@@ -5448,6 +5683,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 )
                             }
                             continue
+                        }
+                        if let incoming = changedHEVCConfig(packet) {
+                            samePIDReinitCount += 1
+                            EngineLog.emit(
+                                "[HLSSegmentProducer] same-PID HEVC parameter-set change #\(samePIDReinitCount) "
+                                + "(\(incoming.width)x\(incoming.height)); versioned init at this keyframe",
+                                category: .session
+                            )
+                            pendingDiscontinuityFlag = true
+                            pendingForceCutFlag = true
+                            pendingVideoProgramSwitch = true
+                            pendingReinitIsAdCreative = false
+                            pendingAdVideoConfig = incoming
                         }
                         // #133 follow-up: gate is open; watch mid-stream keyframes for an in-band SPS/PPS change on
                         // the SAME video PID. The fMP4 avcC froze at write_header, so without a versioned re-init the
@@ -6035,6 +6283,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         }
         freeHeldAudio()
         if let prev = pendingAudioPkt, let audio = audioConfig {
+            pendingAudioPkt = nil
             let prevSeg = streamCopyAudioSegmentIndex(prev, audio: audio)
             if let muxer = ensureMuxer(forSegmentIndex: prevSeg) {
                 finalizeAndWriteAudio(prev, nextDts: nil, audio: audio, muxer: muxer)
@@ -6042,7 +6291,6 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 var pkt: UnsafeMutablePointer<AVPacket>? = prev
                 trackedPacketFree(&pkt)
             }
-            pendingAudioPkt = nil
         }
 
         // EOF tail flush for bridge audio: drains ~100-200 ms remainder (per-feed only emits full frames).
@@ -6176,16 +6424,35 @@ final class HLSSegmentProducer: @unchecked Sendable {
             if !isLive { noteBridgeFilledGaps(bridge) }
             return true
         }
-        if audio.stripAacAdts { Self.stripADTSHeader(packet) }
+        if audio.stripAacAdts {
+            if awaitsAACFormat(packet, audio: audio) {
+                // The last frame of the old format goes out under the init that describes it.
+                if let prev = pendingAudioPkt, let muxer = currentMuxer {
+                    pendingAudioPkt = nil
+                    finalizeAndWriteAudio(prev, nextDts: nil, audio: audio, muxer: muxer)
+                }
+                var pkt: UnsafeMutablePointer<AVPacket>? = packet
+                trackedPacketFree(&pkt)
+                return true
+            }
+            Self.stripADTSHeader(packet)
+        }
+        if let covered = silenceWrittenTo, packet.pointee.dts != Int64.min,
+           Double(packet.pointee.dts) * av_q2d(audio.inputTimeBase) < covered {
+            var pkt: UnsafeMutablePointer<AVPacket>? = packet
+            trackedPacketFree(&pkt)
+            return true
+        }
         let thisAudioSeg: Int = isLive
             ? liveCurrentSegmentIndex
             : (audioFollowsVideoCut ? vodCutter.current : 0)
         if let prev = pendingAudioPkt {
+            // Taken out first: the cut `ensureMuxer` may make frees a packet still held here.
+            pendingAudioPkt = nil
             let prevSeg = streamCopyAudioSegmentIndex(prev, audio: audio)
             guard let muxer = ensureMuxer(forSegmentIndex: prevSeg) else {
                 var pkt: UnsafeMutablePointer<AVPacket>? = prev
                 trackedPacketFree(&pkt)
-                pendingAudioPkt = nil
                 pkt = packet
                 trackedPacketFree(&pkt)
                 return false

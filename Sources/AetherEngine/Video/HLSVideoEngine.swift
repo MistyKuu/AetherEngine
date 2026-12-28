@@ -1825,6 +1825,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// AE#1100: the host's `AetherEngine.liveReopenURL`, asked before each live reopen by URL. Nil
     /// reopens `sourceURL`.
     let liveReopenURL: (@Sendable (URL) -> URL?)?
+    var liveAudioReport: (@Sendable (LiveAudioReport) -> Void)?
 
     /// AE#1084: the URL whose `OriginRequestBudget` books say whether this source is metering us.
     /// `sourceURL` for a URL source; for the VOD TS ingest it is the playlist, because the session's
@@ -2109,7 +2110,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
             do {
                 try dem.open(url: sourceURL, extraHeaders: sourceHTTPHeaders,
                              profile: openProfile.withRequestHeaders(requestHeaders)
-                                .withLiveReopenURL(isLiveSession ? liveReopenURL : nil), isLive: isLiveSession)
+                                .withLiveReopenURL(isLiveSession ? liveReopenURL : nil)
+                                .withLiveAudioReport(liveAudioReport), isLive: isLiveSession)
             } catch {
                 throw Self.openFailure(from: error)
             }
@@ -2965,10 +2967,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 autoAudioStreamIndex = byType
             }
         }
-        let audioStreamIndex: Int32
+        let chosenAudioStreamIndex: Int32
         if let override = audioSourceStreamIndexOverride {
             if Self.isAudioStream(demuxer: audioDem, index: override) {
-                audioStreamIndex = override
+                chosenAudioStreamIndex = override
                 EngineLog.emit(
                     "[HLSVideoEngine] audio: override accepted, sourceStreamIndex=\(override) (auto would have picked \(autoAudioStreamIndex))",
                     category: .session
@@ -2978,10 +2980,19 @@ public final class HLSVideoEngine: @unchecked Sendable {
                     "[HLSVideoEngine] audio: override sourceStreamIndex=\(override) invalid (not an audio stream), falling back to auto=\(autoAudioStreamIndex)",
                     category: .session
                 )
-                audioStreamIndex = autoAudioStreamIndex
+                chosenAudioStreamIndex = autoAudioStreamIndex
             }
         } else {
-            audioStreamIndex = autoAudioStreamIndex
+            chosenAudioStreamIndex = autoAudioStreamIndex
+        }
+        let audioStreamIndex = LiveAudioWish.playable(
+            wanted: chosenAudioStreamIndex, silent: audioDem.silentAudioStreams,
+            bestStream: audioDem.audioStreamIndex, tracks: audioDem.audioTrackInfos().map { Int32($0.id) })
+        if audioStreamIndex != chosenAudioStreamIndex {
+            EngineLog.emit(
+                "[HLSVideoEngine] audio: stream \(chosenAudioStreamIndex) is silent so far, playing "
+                + (audioStreamIndex >= 0 ? "stream \(audioStreamIndex)" : "without sound") + " until it speaks",
+                category: .session)
         }
         var streamCopyAudio: HLSSegmentProducer.AudioConfig?
         var bridgePreferred = false
@@ -3212,7 +3223,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
             sourceAudioStreamIndex: audioStreamIndex,
             sourceAudioStream: audioStreamIndex >= 0 ? audioDem.stream(at: audioStreamIndex) : nil,
             audioDemuxer: audioDem,
-            sourceCarriesAudio: audioDem.firstAudioStreamIndexByType >= 0,
+            sourceCarriesAudio: audioStreamIndex >= 0
+                || (chosenAudioStreamIndex < 0 && audioDem.firstAudioStreamIndexByType >= 0),
             audioHLSCodecs: &audioHLSCodecs,
             audioLanguage: audioLanguage
         )
@@ -4957,6 +4969,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             self.onLiveAudioStreamChanged?(stream, chosen, prod.sourceAudioTracks)
         }
         if liveStallClocksLifted { prod.sourceStarvationTimeoutSeconds = 600 }
+        prod.playsRepeatedMedia = replayReopens.isSpent(now: ProcessInfo.processInfo.systemUptime)
         prod.onFirstHDR10PlusDetected = { [weak self] in
             self?.notifyHDR10PlusOnce()
         }
@@ -5093,6 +5106,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     var liveRecoveryProducer: HLSSegmentProducer?
     var lastReopenSegmentCount = -1
     static let maxBarrenReopenCycles = 3
+    /// Reopens a repeating source has cost lately. Guarded by `restartLock` on the write side.
+    var replayReopens = ReplayReopenBudget()
     /// Live muxerFailed in-place rebuilds, bounded by progress like the reopen cycles above: new segments
     /// since the last death reset the budget (an hours-long channel legitimately crosses several encoder
     /// restarts, so a session-lifetime gate like the VOD #99 one would be wrong here); consecutive barren

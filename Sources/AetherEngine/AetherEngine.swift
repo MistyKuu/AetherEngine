@@ -943,6 +943,12 @@ public final class AetherEngine: ObservableObject {
     /// the source declares none and on the probe-free remote-HLS bypass.
     @Published public internal(set) var sourceVideoProjection: VideoProjection? = nil
 
+    /// The clockwise quarter turn (90, 180 or 270) the source declares in its display matrix, read at load.
+    /// The engine draws the coded picture as it is, so a host that wants it upright turns it or plays the
+    /// source elsewhere. nil before load, for an upright or mirrored picture, for any other angle and on the
+    /// probe-free remote-HLS bypass.
+    @Published public internal(set) var sourceVideoTurn: Int? = nil
+
     /// Declared source video bitrate in bits/second (0 when the container declares none). From the video
     /// stream's `codecpar.bit_rate`, or the Matroska `BPS` statistics tag when that is 0 (mkvmerge). Static
     /// container info for Stats-for-Nerds; the live per-second rate lives in `LiveTelemetry`.
@@ -4128,6 +4134,7 @@ public final class AetherEngine: ObservableObject {
     /// not a slot (audit FEA-103): a channel with two undecodable tracks would otherwise re-hang on the
     /// second one, after the viewer's pick, with nothing surfaced.
     var undecodableLiveAudioStreamIndices: Set<Int32> = []
+    var liveAudioWish = LiveAudioWish()
     /// #65 final rung, storm shape: on a frozen live playlist each stage-2 reload replays the tail,
     /// re-stalls within seconds, and the fresh stall SUPERSEDES the ladder task before its
     /// post-reload rung can run, so the reload cycle alone would loop forever. This gate persists
@@ -6312,6 +6319,8 @@ public final class AetherEngine: ObservableObject {
         softwarePathEscalationBudget = SoftwarePathEscalation.Budget()
         undecodableLiveAudioStreamIndices = Self.undecodableAudioStreamIndicesAcrossLoad(
             undecodableLiveAudioStreamIndices, sessionPreservingReload: sessionPreservingReloadInFlight)
+        let keepsLiveAudioWish = sessionPreservingReloadInFlight
+        if !keepsLiveAudioWish { liveAudioWish = LiveAudioWish() }
         masterFallbackUsed = false
         nativeSubtitleReanchorTask?.cancel()
         nativeSubtitleReanchorTask = nil
@@ -6425,6 +6434,7 @@ public final class AetherEngine: ObservableObject {
         var detectedVideoStreamFormat: VideoStreamFormat? = nil
         var detectedVideoStereoLayout: VideoStereoLayout? = nil
         var detectedVideoProjection: VideoProjection? = nil
+        var detectedVideoTurn: Int? = nil
         var detectedDVProfile: Bool = false
         // `dolbyVisionHandling = .baseLayerOnly` resolved against this source: the two halves the
         // format clamp, the criteria request and the software-path guard below all read.
@@ -6661,6 +6671,7 @@ public final class AetherEngine: ObservableObject {
                 detectedVideoStreamFormat = VideoStreamFormat(codecpar: stream.pointee.codecpar)
                 detectedVideoStereoLayout = stereoLayout(for: stream, in: probe, options: options)
                 detectedVideoProjection = VideoProjection.container(stream.pointee.codecpar)
+                detectedVideoTurn = VideoTurnSignal.quarterTurn(stream.pointee.codecpar)
             }
             probedAudioTracks = probe.audioTrackInfos()
             probedSubtitleTracks = probe.subtitleTrackInfos()
@@ -6845,13 +6856,15 @@ public final class AetherEngine: ObservableObject {
         sourceVideoStreamFormat = detectedVideoStreamFormat
         sourceVideoStereoLayout = detectedVideoStereoLayout
         sourceVideoProjection = detectedVideoProjection
+        sourceVideoTurn = detectedVideoTurn
         sourceVideoCodecName = detectedCodecID == AV_CODEC_ID_NONE
             ? nil
             : avcodec_get_name(detectedCodecID).map { String(cString: $0) }
         sourceContainerFormat = probeOpened ? probe.containerFormatName : nil
         // AE#1226: only Matroska carries attachments, so any other container is settled once it is known.
         if !Self.isMatroska(containerFormat: sourceContainerFormat) { attachmentReadState = .notApplicable }
-        audioTracks = probedAudioTracks
+        audioTracks = options.isLive
+            ? liveAudioWish.marked(probedAudioTracks, silent: probe.silentAudioStreams) : probedAudioTracks
         ledgerDiscTitleID = probeOpened ? probe.selectedDiscTitleID : nil
         applyConfirmedTrackFlags()
         subtitleTracks = probedSubtitleTracks
@@ -6901,7 +6914,13 @@ public final class AetherEngine: ObservableObject {
             prefersLossless: options.audioBridgeMode == .lossless,
             defaultIndex: probedDefaultAudioIndex
         ) ?? (probeOpened ? nil : audioSourceStreamIndex)
-        let resolvedInitialAudio = selectedAudio ?? probedDefaultAudioIndex
+        let chosenAudio = selectedAudio ?? probedDefaultAudioIndex
+        liveAudioWish.loaded(
+            silent: probe.silentAudioStreams, chosen: chosenAudio, asked: selectedAudio != nil,
+            keepsWish: keepsLiveAudioWish)
+        let resolvedInitialAudio = LiveAudioWish.playable(
+            wanted: chosenAudio, silent: probe.silentAudioStreams, bestStream: probedDefaultAudioIndex,
+            tracks: probedAudioTracks.map { Int32($0.id) })
         activeAudioTrackIndex = resolvedInitialAudio >= 0 ? Int(resolvedInitialAudio) : nil
         #if !os(tvOS)
         // AE#923: started here so the registration overlaps the display criteria and routing; `loadNative`
@@ -9670,6 +9689,7 @@ public final class AetherEngine: ObservableObject {
         sourceVideoStreamFormat = nil
         sourceVideoStereoLayout = nil
         sourceVideoProjection = nil
+        sourceVideoTurn = nil
         decodedVideoFormat = nil
         sourceVideoCodecName = nil
         sourceContainerFormat = nil
@@ -11158,6 +11178,7 @@ public final class AetherEngine: ObservableObject {
             )
             return
         }
+        if keepsSoundUntilTrackSpeaks(index) { return }
         // AE#1100: a switch the software host serves from its ring or backlog never reads the source again,
         // so the two refusals below, both about reopening it, do not apply.
         let switchesInPlace = softwareHost?.canSwitchLiveAudioInPlaceOnceTheClockStarts(to: Int32(index)) ?? false

@@ -1073,7 +1073,8 @@ public struct LoadOptions: Sendable, Equatable {
     public var liveJoinProfile: LiveJoinProfile = .fastZap
 
     /// HTTP VOD opening budgets. Applied to the initial playback reader and its reopens;
-    /// live, sequential-only sources and disposable frame probes retain their own policies.
+    /// sequential-only sources and disposable frame probes retain their own policies. A live source
+    /// takes `firstByteTimeout` when it is longer than the default of 15 s.
     public var sourceOpenPolicy: SourceOpenPolicy = .init()
 
     /// The longest one detour block fetch waits before the reader reconnects at its offset, for this load's
@@ -2356,6 +2357,9 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// Container disposition `VISUAL_IMPAIRED` (audio description: narration of what happens on screen,
     /// for blind and low-vision viewers). Set by MKV `FlagVisualImpaired`, MP4 and MPEG-TS (AE#919).
     public let isVisualImpaired: Bool
+    /// Live MPEG-TS, audio only: the track was announced but had sent nothing when the channel opened. Stays set
+    /// for the session, so a host can keep such a track out of an automatic choice.
+    public internal(set) var startsSilent = false
     /// EAC3 with JOC profile (Dolby Atmos). Lets the UI surface "Atmos" instead of the bed channel count (typically 5.1).
     /// Settable inside the module so `probeDetectingAtmos` can confirm it post-decode without rebuilding the struct field by field.
     public internal(set) var isAtmos: Bool

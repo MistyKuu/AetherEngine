@@ -44,7 +44,7 @@ extension HLSSegmentProducer {
             forwardUnverifiedDamagedBoundary()
             return
         }
-        if let evidence = liveReplayGuard.confirmedPrefix {
+        if !playsRepeatedMedia, let evidence = liveReplayGuard.confirmedPrefix {
             let code: String = switch reason {
             case let value where value.hasPrefix("track diverged"): "track_diverged"
             case "source read failed before overlap was confirmed": "read_failed"
