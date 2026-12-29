@@ -2570,6 +2570,11 @@ public final class AetherEngine: ObservableObject {
         forceSoftwarePathForTesting = on
     }
 
+    /// TEST-ONLY: routes a turned film as on iOS and tvOS, where AVPlayer does not turn HLS (`VideoTurnSignal`).
+    public nonisolated static func setAVPlayerTurnsHLSForTesting(_ on: Bool) {
+        VideoTurnSignal.isDoneByAVPlayerInHLS = on
+    }
+
     /// TEST-ONLY: makes every audio pipeline fail to build, so the AE#462 video-only drop is
     /// reachable without a source whose codec this FFmpeg build has no decoder for. Honored by the
     /// loopback cascade and by `SoftwarePlaybackHost`'s decoder open. Set only via
@@ -3698,9 +3703,9 @@ public final class AetherEngine: ObservableObject {
     /// #853: the refresh rate the last load asked the display for, for tests on platforms where the
     /// criteria write does nothing (macOS).
     var lastRequestedDisplayRate: Double?
-    /// AE#1070: set when the declared-interlace rule decided this session's route, to whether a video
+    /// AE#1070: set when the declared-interlace rule, or the turn of a film (`VideoTurnSignal.route`), decided this session's route, to whether a video
     /// receiver held the AirPlay route at that load (true: native, so the receiver gets a picture; false:
-    /// the software deinterlacer). nil when interlace had no say. Cleared in stopInternal.
+    /// the software host). nil when neither had a say. Cleared in stopInternal.
     var interlaceRouteReceiverAtLoad: Bool?
     /// The transcode route (`LoadOptions.transcodesVideoForAirPlayReceiver`): set when this session's
     /// source is one the route takes while a video receiver holds the AirPlay route, to whether one
@@ -7933,6 +7938,22 @@ public final class AetherEngine: ObservableObject {
                 EngineLog.emit("[AetherEngine] bitstream passthrough: \(passthroughCodec) takes the software "
                                + "host", category: .engine)
             }
+        }
+        if !useSoftwarePath, detectedVideoTurn != nil, videoTranscodeCodec == nil, let route = VideoTurnSignal.route(
+            turn: detectedVideoTurn,
+            isDoneByAVPlayerInHLS: VideoTurnSignal.isDoneByAVPlayerInHLS,
+            receiverShowsVideo: airPlayVideoReceiver,
+            cannotBeDrawn: probe.stream(at: probe.videoStreamIndex).flatMap { Self.dvConfig(stream: $0) }.map {
+                VideoRoutingPolicy.softwarePathCannotRepresent(
+                    codecID: detectedCodecID, dvProfile: correctedDVProfile ?? $0.profile,
+                    dvBlCompatID: $0.blCompatID, presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer,
+                    opensProfile5: sourceOpensProfile5InSoftware)
+            } ?? false) {
+            useSoftwarePath = route.drawnByEngine
+            interlaceRouteReceiverAtLoad = route.receiverAtLoad
+            EngineLog.emit("[AetherEngine] the film asks for a turn of \(detectedVideoTurn ?? 0) degrees, which AVPlayer "
+                           + "does not do for HLS here: \(route.drawnByEngine ? "software host" : "native all the same, a receiver shows the video")",
+                           category: .engine)
         }
         // TEST-ONLY: forces SW path for aetherctl live --sw; unset in shipping builds.
         if Self.forceSoftwarePathForTesting {

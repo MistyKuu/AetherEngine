@@ -9,6 +9,30 @@ struct VideoTurnSignalTests {
 
     private static let one: Int32 = 0x0001_0000
 
+    @Test("a turned film is drawn by the engine only where AVPlayer leaves it on its side", arguments: [90, 180, 270])
+    func drawnHere(_ turn: Int) {
+        func route(_ turn: Int?, avPlayer: Bool = false, receiver: Bool = false, cannot: Bool = false) -> (drawnByEngine: Bool, receiverAtLoad: Bool)? {
+            VideoTurnSignal.route(turn: turn, isDoneByAVPlayerInHLS: avPlayer, receiverShowsVideo: receiver, cannotBeDrawn: cannot)
+        }
+        #expect(route(turn)?.drawnByEngine == true)
+        #expect(route(nil) == nil)
+        #expect(route(turn, avPlayer: true) == nil)
+        #expect(route(turn, cannot: true) == nil)
+    }
+
+    @Test("a receiver that shows the video gets the film, and the film follows it there and back")
+    func followsTheReceiver() throws {
+        for (atLoad, now) in [(false, true), (true, false)] {
+            let route = try #require(VideoTurnSignal.route(
+                turn: 90, isDoneByAVPlayerInHLS: false, receiverShowsVideo: atLoad, cannotBeDrawn: false))
+            #expect(route.drawnByEngine == !atLoad)
+            #expect(AetherEngine.interlaceRouteNeedsReload(
+                receiverAtLoad: route.receiverAtLoad, receiverNow: now, sessionSettled: true, reopensAtPosition: true))
+            #expect(!AetherEngine.interlaceRouteNeedsReload(
+                receiverAtLoad: route.receiverAtLoad, receiverNow: atLoad, sessionSettled: true, reopensAtPosition: true))
+        }
+    }
+
     /// 64x48 H.264, five pictures, with the matrix of its track header replaced per case.
     private static let film = Data(base64Encoded: """
     AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAANTbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAMgAAQAAAQAAAAAAAAAAAA\

@@ -92,8 +92,8 @@ extension AetherEngine {
             : transcodeBefore != nil
             ? "[AirPlay] a video receiver \(receiverNow ? "now holds" : "let go of") the route; reloading "
               + (receiverNow ? "onto the transcode route so it gets the picture" : "off the transcode route")
-            : "[AirPlay] AE#1070 interlaced H.264: a video receiver \(receiverNow ? "now holds" : "let go of") "
-            + "the route; reloading onto the \(receiverNow ? "native route so it gets the picture" : "software deinterlacer")",
+            : "[AirPlay] AE#1070 interlaced H.264 or a turned film: a video receiver \(receiverNow ? "now holds" : "let go of") "
+            + "the route; reloading onto the \(receiverNow ? "native route so it gets the picture" : "software host")",
             category: .engine)
         let generation = loadGeneration
         Task {
