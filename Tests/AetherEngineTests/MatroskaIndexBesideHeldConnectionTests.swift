@@ -108,7 +108,7 @@ struct MatroskaIndexBesideHeldConnectionTests {
     func silenceIsNoRefusal(_ refusedBefore: Bool, limit: Int?) throws {
         let answersAgain = LockedCounter()
         let made = ThrottledOriginServer(totalSize: Self.total, patternedBody: true, head: Self.matroska, respond: { _, offset, _ in
-            offset >= Self.index && answersAgain.value == 0 ? .serveThenGoSilent(afterBytes: 0) : .serve206
+            offset >= Self.total - 8 * 1024 * 1024 && answersAgain.value == 0 ? .serveThenGoSilent(afterBytes: 0) : .serve206
         })
         let server = try #require(made)
         defer { server.stop() }
