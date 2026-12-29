@@ -44,8 +44,9 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// The host declared that this origin takes one request at a time.
     var originAllowsOneRequest: Bool { OriginRequestBudget.shared.hostAllowsOneRequest(for: url) }
 
-    /// Set once the end of a Matroska film with its Cues could not be read, whatever the answer was: 509, 403, 458,
-    /// 460 or none. The index stays short until this reader is gone, so a jump must not search for it later either.
+    /// Set once the source refused the end of a Matroska film with its Cues, whatever the status was: 509, 403, 458
+    /// or 460. The index stays short until this reader is gone, so a jump must not search for it later either.
+    /// No answer in time counts only on an origin that refused before: any other one is slow, not full.
     var indexIsMissing: Bool { winCond.withLock { indexReadFailed } }
     private var indexReadFailed = false
     func loseIndexForTesting() { winCond.withLock { indexReadFailed = true } }
@@ -1264,6 +1265,8 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// The generation `awaitFirstPersistentData` is waiting on, while it waits. Its first byte is
     /// governed by the open policy's budget, not by the delivery-gap watchdog.
     private var openAwaitedGeneration: Int?
+    /// The short wait of `firstByteAfterRefusalSeconds` ran out once in this read lineage. Demux-thread-only.
+    private var askedAgainSoon = false
     // Consecutive unproductive reconnects (demux-thread-only).
     private var unproductiveReconnects = 0
     private var bytesAtLastReconnect: Int64 = 0
@@ -2985,18 +2988,18 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
             sourceByteStore?.noteReadPosition(storeReaderID, offset: position)
             applyThrottle(deliveredBytes: Int(n))
         }
-        if n < 0 { noteFailedIndexRead() }
+        if n < 0, OriginRequestBudget.shared.hasRefused(url) { noteRefusedIndexRead() }
         readByteBudget.consumed(n)
         return n
     }
 
-    private func noteFailedIndexRead() {
-        let failed = winCond.withLock {
+    private func noteRefusedIndexRead() {
+        let refused = winCond.withLock {
             guard !isClosed, !isReadInterrupted, isMatroskaIndexReadLocked(at: position) else { return false }
             indexReadFailed = true
             return true
         }
-        guard failed else { return }
+        guard refused else { return }
         OriginRequestBudget.shared.noteRefusalWitnessed(for: url)
     }
 
@@ -3726,7 +3729,9 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
                 }
                 enteredForwardWait = true
                 forwardWaitActive = true
-                let patience = !isLive && !connFirstDataSeen && originRefusedRecently(within: Self.refusalCountsSeconds)
+                let asksAgainSoon = !isLive && !connFirstDataSeen && !askedAgainSoon
+                    && originRefusedRecently(within: Self.refusalCountsSeconds)
+                let patience = asksAgainSoon
                     ? min(connStallTimeout, Self.firstByteAfterRefusalSeconds) : connStallTimeout
                 let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: patience), readDeadline))
                 winCond.unlock()
@@ -3738,6 +3743,7 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
                 // A store feed waiting for the playback reader has nothing on the link to
                 // stall. Its feed ends by itself when the playback reader will not bring the bytes.
                 if !signaled, waitsForPlayback { continue }
+                if !signaled, asksAgainSoon { askedAgainSoon = true }
                 if !signaled {
                     if liveBodyIsMP4 {
                         winCond.lock()
@@ -3804,6 +3810,7 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
             if status >= 400, winCond.withLock({ isMatroskaIndexReadLocked(at: curPosition) }) {
                 EngineLog.emit("[AVIOReader] \(label) the source refused the index at \(curPosition) (status \(status)); "
                                + "going on without it", category: .demux)
+                noteRefusedIndexRead()
                 return totalRead > 0 ? Int32(totalRead) : -1
             }
             let isCredentialRefusal = refusal.isCredentialRefusal
@@ -3861,6 +3868,7 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// AE#1497: see `AVIOProvider`. The streaks of a refusing origin stay, so such a one gets a single request.
     func startNewReadLineage() {
         unproductiveReconnects = 0
+        askedAgainSoon = false
         bytesAtLastReconnect = cumulativeBytesFetched
         // A reposition starts a new lineage: the faulted-refill pacing belongs to the frontier
         // it was charged at, and holding a seek's refill to it would pace a healthy target.
@@ -4188,7 +4196,8 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// took the last slot of a two-request origin and left the inner one waiting its whole budget for
     /// a slot this same fetch was holding, +4 s per block, with a third request on the books.
     /// An origin that refused lately sends a full account to an address that never answers. A request that still has
-    /// no byte after this long is asked again; the account frees a closed connection meanwhile.
+    /// no byte after this long is asked again; the account frees a closed connection meanwhile. Once per read
+    /// lineage: an origin that is only slow needs the full wait on the next request, or it is never heard out.
     static let firstByteAfterRefusalSeconds: TimeInterval = 5
     static let refusalCountsSeconds: TimeInterval = 60
     private static let matroskaMagic = Data([0x1A, 0x45, 0xDF, 0xA3])

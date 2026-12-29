@@ -10,10 +10,10 @@ struct MatroskaIndexBesideHeldConnectionTests {
     private static let index = total - 6 * 1024
     private static let matroska: [UInt8] = [0x1A, 0x45, 0xDF, 0xA3]
 
-    private func opened(_ server: ThrottledOriginServer, refusedBefore: Bool,
+    private func opened(_ server: ThrottledOriginServer, refusedBefore: Bool, limit: Int? = 1,
                         stallTimeout: TimeInterval = 20) throws -> (AVIOReader, URL) {
         let url = try #require(URL(string: "http://127.0.0.1:\(server.port)/film.mkv"))
-        OriginRequestBudget.shared.setHostLimit(1, for: url)
+        OriginRequestBudget.shared.setHostLimit(limit, for: url)
         if refusedBefore { OriginRequestBudget.shared.noteRefusalWitnessed(for: url) }
         let reader = AVIOReader(url: url, connStallTimeout: stallTimeout, heldConnection: true, backoffScale: 0.05)
         try reader.open()
@@ -85,11 +85,10 @@ struct MatroskaIndexBesideHeldConnectionTests {
     }
 
     @Test("whatever the refusal is, the index counts as missing for as long as the film is open",
-          .timeLimit(.minutes(1)), arguments: [403, 458, 460, 509, 503, nil])
-    func everyRefusalCounts(_ status: Int?) throws {
+          .timeLimit(.minutes(1)), arguments: [403, 458, 460, 509, 503])
+    func everyRefusalCounts(_ status: Int) throws {
         let made = ThrottledOriginServer(totalSize: Self.total, patternedBody: true, head: Self.matroska, respond: { _, offset, _ in
-            guard offset >= Self.index else { return .serve206 }
-            return status.map { .status($0) } ?? .serveThenGoSilent(afterBytes: 0)
+            offset >= Self.index ? .status(status) : .serve206
         })
         let server = try #require(made)
         defer { server.stop() }
@@ -102,6 +101,27 @@ struct MatroskaIndexBesideHeldConnectionTests {
         reader.endIndexPass()
         #expect(reader.indexIsMissing)
         #expect(OriginRequestBudget.shared.hasRefused(url))
+    }
+
+    @Test("an index that did not come in time counts as missing only where the source refused before",
+          .timeLimit(.minutes(1)), arguments: [(false, 1), (false, nil), (true, 1), (true, nil)])
+    func silenceIsNoRefusal(_ refusedBefore: Bool, limit: Int?) throws {
+        let asked = LockedCounter()
+        let made = ThrottledOriginServer(totalSize: Self.total, patternedBody: true, head: Self.matroska, respond: { _, offset, _ in
+            offset >= Self.index && asked.next() == 1 ? .serveThenGoSilent(afterBytes: 0) : .serve206
+        })
+        let server = try #require(made)
+        defer { server.stop() }
+        let (reader, url) = try opened(server, refusedBefore: refusedBefore, limit: limit)
+        defer { reader.markClosed(); reader.close(); OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+        reader.beginReadDeadline(secondsFromNow: 3)
+        #expect(read(reader, at: Self.index) < 0)
+        reader.endReadDeadline()
+        reader.endIndexPass()
+        #expect(reader.indexIsMissing == refusedBefore)
+        #expect(reader.originRefusedRecently(within: 60) == refusedBefore)
+        #expect(read(reader, at: 4096) > 0)
+        #expect(read(reader, at: Self.index) == 4096)
     }
 
     @Test("reading past the end of the index is no refusal", .timeLimit(.minutes(1)))
@@ -150,6 +170,27 @@ struct MatroskaIndexBesideHeldConnectionTests {
         #expect(read(reader, at: far) > 0)
         let waited = Date().timeIntervalSince(began)
         #expect(waited > 4 && waited < 12, "\(waited)")
+    }
+
+    @Test("a slow answer after a refusal is cut off once and then waited for", .timeLimit(.minutes(2)))
+    func slowAnswerAfterARefusal() throws {
+        let far = Self.total / 2
+        let asked = LockedCounter()
+        let made = ThrottledOriginServer(totalSize: Self.total, patternedBody: true, respond: { _, offset, _ in
+            guard offset == far else { return .serve206 }
+            guard asked.next() > 1 else { return .status(509) }
+            Thread.sleep(forTimeInterval: 8)
+            return .serve206
+        })
+        let server = try #require(made)
+        defer { server.stop() }
+        let (reader, url) = try opened(server, refusedBefore: false)
+        defer { reader.markClosed(); reader.close(); OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+        let began = Date()
+        #expect(read(reader, at: far) > 0)
+        let waited = Date().timeIntervalSince(began)
+        #expect(asked.value == 3)
+        #expect(waited > 12 && waited < 20, "\(waited)")
     }
 }
 
