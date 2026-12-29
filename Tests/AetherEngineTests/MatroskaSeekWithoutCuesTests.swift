@@ -290,6 +290,36 @@ struct MatroskaSeekWithoutCuesTests {
         #expect(first.key && first.seconds == 420, "\(first)")
     }
 
+    @Test("just after a refusal a near target is read up to, a far one is still searched")
+    func readsOnAfterARefusal() {
+        let start = MatroskaClusterLocator.Cluster(position: 0, ticks: 0)
+        let megabyte: Int64 = 1024 * 1024
+        func readsOn(_ target: Int64, refused: Bool = true) -> Bool {
+            Demuxer.readsOnToTarget(target, start: start, size: 480 * megabyte, endTicks: 1000, refusedRecently: refused)
+        }
+        #expect(readsOn(100))
+        #expect(!readsOn(101))
+        #expect(!readsOn(100, refused: false))
+    }
+
+    @Test("a refused origin gets no further connection for a near target")
+    func noConnectionForANearTargetAfterARefusal() throws {
+        let origin = try #require(KeepAliveRangeOrigin(data: UncuedMatroska.file(), contentType: "video/x-matroska"))
+        defer { origin.stop() }
+        let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/film.mkv"))
+        defer { OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+        OriginRequestBudget.shared.setHostLimit(1, for: url)
+        let demuxer = Demuxer()
+        try demuxer.open(url: url, profile: .playback.withHeldSourceConnection(true))
+        defer { demuxer.close() }
+        OriginRequestBudget.shared.noteRefusalWitnessed(for: url)
+        let before = origin.servedRanges.count
+        #expect(demuxer.seek(to: 200_000, streamIndex: 0))
+        let first = try #require(try Self.nextVideo(demuxer))
+        #expect(first.seconds <= 200 && first.seconds > 0, "\(first)")
+        #expect(origin.servedRanges.count - before <= 1, "\(origin.servedRanges.count - before) requests")
+    }
+
     @Test("a file with Cues keeps libavformat's own seek")
     func cuesStayInCharge() throws {
         let (demuxer, _) = try Self.open(UncuedMatroska.file(cues: true))

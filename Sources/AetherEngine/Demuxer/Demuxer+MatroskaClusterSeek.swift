@@ -22,6 +22,19 @@ extension Demuxer {
     /// Budget for the search where the caller armed no deadline of its own.
     static let matroskaClusterSearchTimeout: TimeInterval = 15
 
+    /// After a refusal the open connection is worth more than a short search: an account with one connection counts
+    /// a closed one for many seconds, so the first probe costs more than reading this far.
+    static let matroskaReadsOnAfterRefusalBytes: Double = 48 * 1024 * 1024
+    static let matroskaRefusalCountsSeconds: TimeInterval = 60
+
+    static func readsOnToTarget(
+        _ target: Int64, start: MatroskaClusterLocator.Cluster, size: Int64, endTicks: Int64, refusedRecently: Bool
+    ) -> Bool {
+        guard refusedRecently, target >= start.ticks, endTicks > start.ticks else { return false }
+        let share = Double(target - start.ticks) / Double(endTicks - start.ticks)
+        return share * Double(size - start.position) <= matroskaReadsOnAfterRefusalBytes
+    }
+
     /// Seeks by Cluster timestamps when the index does not reach `timestamp` (in `streamIndex`'s time base, or
     /// `AV_TIME_BASE` for -1). nil when libavformat's own seek is the right one, with nothing moved but the read
     /// position. When the search runs out of time or the origin fails, it lands on the closest cluster it found,
@@ -52,13 +65,22 @@ extension Demuxer {
             guard !matroskaIndexCovers(ctx, target: target, scale: scale, reach: reach) else { return nil }
         }
 
+        let endSeconds = (Double(max(0, ctx.pointee.start_time)) + Double(ctx.pointee.duration)) / Double(AV_TIME_BASE)
+        let endTicks = Int64(min(endSeconds / scale, Self.maxPlausibleIndexTicks))
+        let refusedRecently = (avioProvider as? AVIOReader)?.originRefusedRecently(
+            within: Self.matroskaRefusalCountsSeconds) == true
+        guard !Self.readsOnToTarget(
+            target, start: start, size: size, endTicks: endTicks, refusedRecently: refusedRecently) else {
+            EngineLog.emit("[Demuxer] AE#1320 no Cues up to \(String(format: "%.3f", Double(target) * scale))s: the source "
+                           + "refused a connection just now, reading on through the open one", category: .demux)
+            return nil
+        }
+
         let armsDeadline = armsDeadline && !callerArmedReadDeadline
         if armsDeadline { avioProvider?.beginReadDeadline(secondsFromNow: Self.matroskaClusterSearchTimeout) }
         defer { if armsDeadline { avioProvider?.endReadDeadline() } }
         let began = DispatchTime.now()
         let window = Int64(Self.matroskaClusterWindowSeconds / scale)
-        let endSeconds = (Double(max(0, ctx.pointee.start_time)) + Double(ctx.pointee.duration)) / Double(AV_TIME_BASE)
-        let endTicks = Int64(min(endSeconds / scale, Self.maxPlausibleIndexTicks))
         var probes = 0
         var bytesRead: Int64 = 0
         let sparing = openProfile.avioHeldConnection
