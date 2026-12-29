@@ -2354,7 +2354,7 @@ extension AetherEngine {
         // seek to its head (see `LiveReloadPolicy.skipInitialSeek`).
         var defersLiveMountSeek = false
         if isLive, let provider = nativeVideoSession?.provider {
-            let initialJoin = LiveReloadPolicy.holdsFirstServeForConnectBacklog(
+            let initialJoin = loadedOptions.liveJoinWaitsForBacklog && LiveReloadPolicy.holdsFirstServeForConnectBacklog(
                 isLive: isLive, isRejoin: liveRejoin, startPosition: startPosition)
             if initialJoin {
                 defersLiveMountSeek = provider.armConnectBacklogHold()

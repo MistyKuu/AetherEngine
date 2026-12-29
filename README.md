@@ -5,6 +5,7 @@
 > - `sourceVideoTurn` publishes the quarter turn a file declares (`VideoTurnSignal.swift`);
 > - `sourceOpenPolicy.firstByteTimeout` also holds for live sources;
 > - a live program behind a clock step may change its AAC format or its HEVC settings, or have no sound, and a new sound codec on the same stream asks the host for a fresh session (`LiveFormatChange.swift`, `HLSSegmentProducer.swift`);
+> - a host may turn off the wait for a connect backlog at a live start, `LoadOptions.liveJoinWaitsForBacklog` (`PlayerState.swift`, `AetherEngine+Loading.swift`);
 > - a live recording keeps one timeline across clock steps (`RecordingTimeline.swift`);
 > - a source that repeats itself is opened again at most three times in five minutes (`ReplayReopenBudget.swift`).
 >

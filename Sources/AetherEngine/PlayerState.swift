@@ -1118,6 +1118,11 @@ public struct LoadOptions: Sendable, Equatable {
     /// `liveStartupSingleSegmentMinimumSeconds` explicitly permits a sufficiently long first one.
     public var liveStartupGraceSeconds: Double? = nil
 
+    /// Whether a `.fastZap` loopback join holds its first manifest while a connect backlog lands, for at
+    /// most 1.5 s, so the session starts near the live point. `false` serves as soon as the window
+    /// qualifies: the picture comes sooner, and a source with a deep backlog plays that much behind live.
+    public var liveJoinWaitsForBacklog: Bool = true
+
     /// Opt-in minimum media duration for starting a `.fastZap` loopback live session with one
     /// finalized segment. Nil retains the two-segment minimum. A finite, positive value allows a
     /// single segment at least that long to enter the same bounded-start grace; shorter segments
