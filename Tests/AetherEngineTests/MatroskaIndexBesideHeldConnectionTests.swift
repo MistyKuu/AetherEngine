@@ -67,14 +67,14 @@ struct MatroskaIndexBesideHeldConnectionTests {
     }
 
     @Test("the first refusal ends the search for a Matroska index, any other film keeps asking",
-          .timeLimit(.minutes(1)), arguments: [true, false])
-    func firstRefusalEndsTheSearch(_ isMatroska: Bool) throws {
+          .timeLimit(.minutes(1)), arguments: [(true, 509), (true, 403), (true, 458), (true, 460), (false, 509)])
+    func firstRefusalEndsTheSearch(_ isMatroska: Bool, status: Int) throws {
         let refusals = 3
         let asked = LockedCounter()
         let made = ThrottledOriginServer(
             totalSize: Self.total, patternedBody: true, head: isMatroska ? Self.matroska : [0, 0, 0, 0],
             respond: { _, offset, _ in
-                offset >= Self.index && asked.next() <= refusals ? .status(509) : .serve206
+                offset >= Self.index && asked.next() <= refusals ? .status(status) : .serve206
             })
         let server = try #require(made)
         defer { server.stop() }
