@@ -202,15 +202,15 @@ extension AetherEngine {
     }
 
     /// Whether the software host decodes H.264 and HEVC through VideoToolbox (Sodalite#276). The host's
-    /// option asks for it, and so does a session that only the upscaler, the picture processing or the
-    /// 8-bit PQ rule on tvOS moved off the native path: natively VideoToolbox would have decoded it, so the
+    /// option asks for it, and so does a session that only the upscaler, the picture processing, the turn of a
+    /// film AVPlayer leaves on its side (`VideoTurnSignal`) or the 8-bit PQ rule on tvOS moved off the native path: natively VideoToolbox would have decoded it, so the
     /// hwaccel costs no extra hardware session there, and the CPU stays free for the stage. Measured on an A15 Apple TV with
     /// 1080p25 H.264 under Lanczos: 72% of a core on libavcodec, 17% through VideoToolbox.
     nonisolated static func softwarePathPrefersVideoToolbox(
         option: Bool, softwareOnlyForUpscale: Bool, softwareOnlyForVideoProcessing: Bool,
-        softwareOnlyForEightBitPQ: Bool
+        softwareOnlyForEightBitPQ: Bool, drawnForItsTurn: Bool
     ) -> Bool {
-        option || softwareOnlyForUpscale || softwareOnlyForVideoProcessing || softwareOnlyForEightBitPQ
+        option || drawnForItsTurn || softwareOnlyForUpscale || softwareOnlyForVideoProcessing || softwareOnlyForEightBitPQ
     }
 
     /// Runs the owed return once no load is in flight and the session is playing or paused; called again
