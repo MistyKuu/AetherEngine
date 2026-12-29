@@ -2139,10 +2139,12 @@ final class SoftwarePlaybackHost {
 
         (videoDecoder as? SoftwareVideoDecoder)?.skipsPicturesBeforeFirstKeyframe = isLive
 
-        let baseOnFrame: DecodedFrameHandler = { [weak self] pixelBuffer, pts, hdr10PlusData in
+        let turner = PictureTurner(clockwiseDegrees: vStream.pointee.codecpar.flatMap { VideoTurnSignal.quarterTurn($0) })
+        let baseOnFrame: DecodedFrameHandler = { [weak self] decoded, pts, hdr10PlusData in
             guard let self else { return }
             // AE#491: a frame decoded from a pre-seek packet is not late, it is from somewhere else.
             guard self.decodeGeneration == self.seekGeneration else { return }
+            let pixelBuffer = turner?.upright(decoded) ?? decoded
             // Decoder callback is off-main; SampleBufferRenderer is internally locked.
             self.renderer.enqueue(pixelBuffer: pixelBuffer, pts: pts, hdr10PlusData: self.stripsHDR10Plus ? nil : hdr10PlusData)
             // First-frame milestone: demux reached a video packet + decoder produced a pixel buffer.
