@@ -4177,9 +4177,10 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     private static let matroskaMagic = Data([0x1A, 0x45, 0xDF, 0xA3])
 
     /// Whether a read is that of a Matroska film's Cues, Chapters or Tags at the end of the file, which playback
-    /// can go without. Caller holds `winCond`.
+    /// can go without. Only in the index pass: later a read there is the last seconds of the film. Caller holds
+    /// `winCond`.
     private func isMatroskaIndexReadLocked(at offset: Int64) -> Bool {
-        heldConnectionEnabled && !isLive && !openPhaseActive && fileSize > 0
+        heldConnectionEnabled && !isLive && indexPassActive && fileSize > 0
             && fileSize - offset <= SourcePrewarmPlan.maxTrailingSpanBytes
             && headSpan.starts(with: Self.matroskaMagic)
     }

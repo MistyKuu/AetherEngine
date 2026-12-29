@@ -62,6 +62,8 @@ final class ThrottledOriginServer: @unchecked Sendable {
     /// the reader returns are the bytes at the offset it claims. Default off keeps every existing
     /// test on the historical constant body.
     private let patternedBody: Bool
+    /// The first bytes of the source, over the body, for a reader that looks at the container.
+    private let head: [UInt8]
 
     /// The byte a `patternedBody` origin serves at `offset`. Varies within every 256-byte run and
     /// between runs, so a shifted or reordered read cannot match by accident.
@@ -183,11 +185,13 @@ final class ThrottledOriginServer: @unchecked Sendable {
           refuseAboveConcurrency: Int? = nil,
           ignoreRangeEnd: Bool = false,
           patternedBody: Bool = false,
+          head: [UInt8] = [],
           firstByteDelayUs: @escaping @Sendable (_ isSuffix: Bool) -> useconds_t = { _ in 0 },
           respond: @escaping @Sendable (_ requestIndex: Int, _ offset: Int64, _ path: String) -> Directive = { _, _, _ in .serve206 }) {
         self.totalSize = totalSize
         self.ignoreRangeEnd = ignoreRangeEnd
         self.patternedBody = patternedBody
+        self.head = head
         self.chunkBytes = chunkBytes
         self.throttleUs = throttleUs
         self.refuseAboveConcurrency = refuseAboveConcurrency
@@ -408,9 +412,11 @@ final class ThrottledOriginServer: @unchecked Sendable {
             var n = Int(min(Int64(chunkBytes), remaining - served))
             if let silentAfter { n = Int(min(Int64(n), silentAfter - served)) }
             if let dropAfter { n = Int(min(Int64(n), dropAfter - served)) }
-            let body = patternedBody
+            var body = patternedBody
                 ? Self.patternBytes(at: offset + bodyShift + served, count: n)
                 : Array(chunk[0..<n])
+            let headFrom = Int(clamping: offset + bodyShift + served)
+            for at in headFrom..<max(headFrom, min(head.count, headFrom + n)) { body[at - headFrom] = head[at] }
             guard writeBody(fd, body) else { return false }
             served += Int64(n)
             if throttleUs > 0 { usleep(throttleUs) }
