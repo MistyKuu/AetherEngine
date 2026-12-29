@@ -3621,7 +3621,18 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
 
             if curPosition > frontier + forwardLimit {
                 let nearEOFTailLen = preserveByteZeroNearEOF ? Int(fileSize - curPosition) : 0
+                let indexLength = isMatroskaIndexReadLocked(at: curPosition) && activeTransfer != nil
+                    ? Int(fileSize - curPosition) : 0
                 winCond.unlock()
+                if indexLength > 0, OriginRequestBudget.shared.hasRefused(url) {
+                    let indexStart = DispatchTime.now()
+                    let fetched = fetchIndexBesideTheConnection(at: curPosition, length: indexLength)
+                    diag.recordDetourFetchAttempt(ms: msSince(indexStart))
+                    guard fetched else {
+                        return totalRead > 0 ? Int32(totalRead) : -1
+                    }
+                    continue
+                }
                 // Far-forward seek. Serve from the detour cache ONLY if the block is already
                 // resident (e.g. the moov region the parser revisits); a genuine forward scrub
                 // misses and re-anchors the streaming window there, never chunk-serving forever.
@@ -3698,7 +3709,9 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
                 }
                 enteredForwardWait = true
                 forwardWaitActive = true
-                let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: connStallTimeout), readDeadline))
+                let patience = !isLive && !connFirstDataSeen && originRefusedRecently(within: Self.refusalCountsSeconds)
+                    ? min(connStallTimeout, Self.firstByteAfterRefusalSeconds) : connStallTimeout
+                let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: patience), readDeadline))
                 winCond.unlock()
                 diag.recordStallWait(ms: msSince(waitStart), signaled: signaled)
                 if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }
@@ -3771,6 +3784,11 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
             // that parse seeks fire, so a throttled origin fails cleanly instead of looping (#71).
             let refusal = chargeRefusal(status: status)
             let isRateLimited = refusal.isRateLimited
+            if isRateLimited, winCond.withLock({ isMatroskaIndexReadLocked(at: curPosition) }) {
+                EngineLog.emit("[AVIOReader] \(label) the source refused the index at \(curPosition) (status \(status)); "
+                               + "going on without it", category: .demux)
+                return totalRead > 0 ? Int32(totalRead) : -1
+            }
             let isCredentialRefusal = refusal.isCredentialRefusal
             if refusal.giveUp {
                 EngineLog.emit("[AVIOReader] \(label) reconnect exhausted at offset \(frontier) status=\(status) (\(refusal.streakDescription))\(isLive ? " [live source lost]" : "")", category: .demux)
@@ -4152,7 +4170,40 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// The origin ticket is `syncRequest`'s, and only that one (audit DMX-105): a second acquire here
     /// took the last slot of a two-request origin and left the inner one waiting its whole budget for
     /// a slot this same fetch was holding, +4 s per block, with a third request on the books.
-    private func detourFetchBlock(from offset: Int64, size: Int) -> DetourFetch {
+    /// An origin that refused lately sends a full account to an address that never answers. A request that still has
+    /// no byte after this long is asked again; the account frees a closed connection meanwhile.
+    static let firstByteAfterRefusalSeconds: TimeInterval = 5
+    static let refusalCountsSeconds: TimeInterval = 60
+    private static let matroskaMagic = Data([0x1A, 0x45, 0xDF, 0xA3])
+
+    /// Whether a read is that of a Matroska film's Cues, Chapters or Tags at the end of the file, which playback
+    /// can go without. Caller holds `winCond`.
+    private func isMatroskaIndexReadLocked(at offset: Int64) -> Bool {
+        heldConnectionEnabled && !isLive && !openPhaseActive && fileSize > 0
+            && fileSize - offset <= SourcePrewarmPlan.maxTrailingSpanBytes
+            && headSpan.starts(with: Self.matroskaMagic)
+    }
+
+    /// Asks for the end of the file beside the held connection. An account with one connection counts a closed one
+    /// for many seconds, so closing the working one for the index costs far more than the index saves. A refusal
+    /// leaves the held connection alone and the film goes on without the index.
+    private func fetchIndexBesideTheConnection(at offset: Int64, length: Int) -> Bool {
+        guard case .ok(let data) = detourFetchBlock(from: offset, size: length, besideTheHeldConnection: true),
+              !data.isEmpty else {
+            EngineLog.emit("[AVIOReader] \(label) no index at \(offset) beside the held connection; "
+                           + "going on without it", category: .demux)
+            return false
+        }
+        winCond.withLock {
+            guard !isFullyClosed else { return }
+            tailSpan = ResidentSpan(start: offset, data: data)
+        }
+        EngineLog.emit("[AVIOReader] \(label) index of \(data.count)B at \(offset) fetched beside the held connection",
+                       category: .demux)
+        return !isClosed
+    }
+
+    private func detourFetchBlock(from offset: Int64, size: Int, besideTheHeldConnection: Bool = false) -> DetourFetch {
         let budget = blockFetchBudget
         let rangeEnd = offset + Int64(size) - 1
         var request = URLRequest(engineURL: requestURL())
@@ -4164,7 +4215,8 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
         do {
             let (data, response) = try syncRequest(
                 request, budget: budget, slotLabel: "detour",
-                slotWait: min(budget, Self.shortFetchSlotWaitSeconds))
+                slotWait: min(budget, Self.shortFetchSlotWaitSeconds),
+                besideTheHeldConnection: besideTheHeldConnection)
             if let http = response as? HTTPURLResponse {
                 let status = http.statusCode
                 // Already charged to the origin by `syncRequest`, before it returned the slot.
@@ -6942,7 +6994,7 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     private func syncRequest(_ request: URLRequest, budget: TimeInterval = 35,
                              slotLabel: String = "fetch",
                              slotWait: TimeInterval = AVIOReader.shortFetchSlotWaitSeconds,
-                             session: URLSession? = nil) throws -> (Data, URLResponse) {
+                             session: URLSession? = nil, besideTheHeldConnection: Bool = false) throws -> (Data, URLResponse) {
         // Shared source bytes: a side reader on a one-request origin asks the origin nothing.
         if readsStoreOnly { throw AVIOReaderError.sideFetchForbidden }
         // #377: every short fetch the reader makes (detour blocks, size probes, HEAD) funnels
@@ -6950,10 +7002,9 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
         // Refusals are charged before the completion callback returns the slot. Early exit
         // releases the same lease idempotently.
         let slotURL = request.url ?? url
-        let ticket = try requestTicket(
-            for: slotURL, label: "\(label) \(slotLabel)", timeout: slotWait)
-        let lease = OriginRequestBudget.Lease(ticket)
-        defer { lease.release() }
+        let lease = besideTheHeldConnection ? nil : OriginRequestBudget.Lease(
+            try requestTicket(for: slotURL, label: "\(label) \(slotLabel)", timeout: slotWait))
+        defer { lease?.release() }
 
         let delegate = ChunkFetchDelegate(extraHeaders: headers(for: request.url),
                                           bodyLimit: Self.expectedBodyBytes(for: request), diagnosticContext: diagnosticContext)
@@ -6967,7 +7018,7 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
         let semaphore = DispatchSemaphore(value: 0)
         delegate.onCompletion = { [weak self] response in
             self?.noteRateLimitedResponse(response)
-            lease.release()
+            lease?.release()
             semaphore.signal()
         }
         delegate.onResolved = { [weak self] resolved in

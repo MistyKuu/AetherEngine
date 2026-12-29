@@ -1096,6 +1096,11 @@ final class OriginRequestBudget: @unchecked Sendable {
         return elapsed <= window
     }
 
+    /// True when this origin refused a request in this process.
+    func hasRefused(_ url: URL) -> Bool {
+        refusedRecently(url, within: .infinity)
+    }
+
     // MARK: - Dropped redirect targets (#377 round 5)
 
     /// The ladder dropped `target` because requests through it were being refused. Recorded on the
