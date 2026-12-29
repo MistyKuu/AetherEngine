@@ -22,7 +22,8 @@ extension Demuxer {
     /// Budget for the search where the caller armed no deadline of its own.
     static let matroskaClusterSearchTimeout: TimeInterval = 15
 
-    /// How long a refused connection keeps the search away. An account with one connection counts a closed one for
+    /// How long a refused connection keeps the search away. Where the refusal took the Cues of the film, it does so
+    /// for as long as the film is open (`AVIOReader.indexIsMissing`). An account with one connection counts a closed one for
     /// many seconds, so the first probe is refused too, runs the search out of time and has cost the working
     /// connection by then. Reading on through that one always arrives.
     static let matroskaRefusalCountsSeconds: TimeInterval = 60
@@ -57,9 +58,10 @@ extension Demuxer {
             guard !matroskaIndexCovers(ctx, target: target, scale: scale, reach: reach) else { return nil }
         }
 
-        if (avioProvider as? AVIOReader)?.originRefusedRecently(within: Self.matroskaRefusalCountsSeconds) == true {
-            EngineLog.emit("[Demuxer] AE#1320 no Cues up to \(String(format: "%.3f", Double(target) * scale))s: the source "
-                           + "refused a connection just now, reading on through the open one", category: .demux)
+        if let reader = avioProvider as? AVIOReader,
+           reader.indexIsMissing || reader.originRefusedRecently(within: Self.matroskaRefusalCountsSeconds) {
+            EngineLog.emit("[Demuxer] AE#1320 no Cues up to \(String(format: "%.3f", Double(target) * scale))s and the "
+                           + "source refused a connection: reading on through the open one", category: .demux)
             return nil
         }
 

@@ -14,7 +14,16 @@ final class PictureTurner: @unchecked Sendable {
     private var session: VTPixelRotationSession?
     private var pool: CVPixelBufferPool?
     private var poolShape: Shape?
-    private var gaveUp = false
+    private var failedInARow = 0
+    private let rotate: Rotate
+
+    typealias Rotate = @Sendable (VTPixelRotationSession, CVPixelBuffer, CVPixelBuffer) -> OSStatus
+
+    /// The system takes a session away, for one when the phone is locked or the app leaves the screen, and a new one
+    /// works again. After this many frames in a row that could not be turned, only every `framesBetweenAttempts`th
+    /// is tried, so a source that can never be turned costs next to nothing.
+    static let failuresBeforeResting = 5
+    static let framesBetweenAttempts = 30
 
     private struct Shape: Equatable {
         let width: Int
@@ -22,8 +31,9 @@ final class PictureTurner: @unchecked Sendable {
         let format: OSType
     }
 
-    init?(clockwiseDegrees: Int?) {
+    init?(clockwiseDegrees: Int?, rotate: @escaping Rotate = { VTPixelRotationSessionRotateImage($0, $1, $2) }) {
         guard let clockwiseDegrees, Self.rotation(clockwiseDegrees) != nil else { return nil }
+        self.rotate = rotate
         self.clockwiseDegrees = clockwiseDegrees
     }
 
@@ -48,19 +58,50 @@ final class PictureTurner: @unchecked Sendable {
     func upright(_ frame: CVPixelBuffer) -> CVPixelBuffer {
         lock.lock()
         defer { lock.unlock() }
-        guard !gaveUp else { return frame }
-        guard let session = readySession(), let turned = blankFrame(for: frame) else { return giveUp(frame, "no session or buffer") }
-        let status = VTPixelRotationSessionRotateImage(session, frame, turned)
-        guard status == noErr else { return giveUp(frame, "status \(status)") }
+        guard !restsOnThisFrame else {
+            failedInARow += 1
+            return frame
+        }
+        guard let turned = rotated(frame) ?? rotated(frame) else {
+            failedInARow += 1
+            return frame
+        }
+        if failedInARow > 0 {
+            EngineLog.emit("[SWHost] the picture is turned again after \(failedInARow) frame(s)", category: .swPlayback)
+        }
+        failedInARow = 0
         carryAttachments(from: frame, to: turned)
         return turned
     }
 
-    private func giveUp(_ frame: CVPixelBuffer, _ reason: String) -> CVPixelBuffer {
-        gaveUp = true
-        EngineLog.emit("[SWHost] the picture cannot be turned by \(clockwiseDegrees) degrees (\(reason)); it is shown as coded",
+    private var restsOnThisFrame: Bool {
+        failedInARow >= Self.failuresBeforeResting && failedInARow % Self.framesBetweenAttempts != 0
+    }
+
+    /// A failure takes the session with it, so the next attempt, on the same frame, starts with a new one.
+    private func rotated(_ frame: CVPixelBuffer) -> CVPixelBuffer? {
+        guard let session = readySession(), let turned = blankFrame(for: frame) else {
+            dropSession(because: "no session or buffer")
+            return nil
+        }
+        let status = rotate(session, frame, turned)
+        guard status == noErr else {
+            dropSession(because: "status \(status)")
+            return nil
+        }
+        return turned
+    }
+
+    private func dropSession(because reason: String) {
+        if let session { VTPixelRotationSessionInvalidate(session) }
+        session = nil
+        guard failedInARow == 0 else { return }
+        EngineLog.emit("[SWHost] a frame could not be turned by \(clockwiseDegrees) degrees (\(reason)); trying a new session",
                        category: .swPlayback)
-        return frame
+    }
+
+    func loseSessionForTesting() {
+        lock.withLock { if let session { VTPixelRotationSessionInvalidate(session) } }
     }
 
     private func readySession() -> VTPixelRotationSession? {

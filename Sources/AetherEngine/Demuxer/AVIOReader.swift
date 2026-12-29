@@ -44,6 +44,12 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// The host declared that this origin takes one request at a time.
     var originAllowsOneRequest: Bool { OriginRequestBudget.shared.hostAllowsOneRequest(for: url) }
 
+    /// Set once the end of a Matroska film with its Cues could not be read, whatever the answer was: 509, 403, 458,
+    /// 460 or none. The index stays short until this reader is gone, so a jump must not search for it later either.
+    var indexIsMissing: Bool { winCond.withLock { indexReadFailed } }
+    private var indexReadFailed = false
+    func loseIndexForTesting() { winCond.withLock { indexReadFailed = true } }
+
     func originRefusedRecently(within seconds: TimeInterval) -> Bool {
         OriginRequestBudget.shared.refusedRecently(url, within: seconds)
     }
@@ -2979,8 +2985,19 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
             sourceByteStore?.noteReadPosition(storeReaderID, offset: position)
             applyThrottle(deliveredBytes: Int(n))
         }
+        if n < 0 { noteFailedIndexRead() }
         readByteBudget.consumed(n)
         return n
+    }
+
+    private func noteFailedIndexRead() {
+        let failed = winCond.withLock {
+            guard !isClosed, !isReadInterrupted, isMatroskaIndexReadLocked(at: position) else { return false }
+            indexReadFailed = true
+            return true
+        }
+        guard failed else { return }
+        OriginRequestBudget.shared.noteRefusalWitnessed(for: url)
     }
 
     // MARK: - Seekable Read (Range-based)
@@ -3784,7 +3801,7 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
             // that parse seeks fire, so a throttled origin fails cleanly instead of looping (#71).
             let refusal = chargeRefusal(status: status)
             let isRateLimited = refusal.isRateLimited
-            if isRateLimited, winCond.withLock({ isMatroskaIndexReadLocked(at: curPosition) }) {
+            if status >= 400, winCond.withLock({ isMatroskaIndexReadLocked(at: curPosition) }) {
                 EngineLog.emit("[AVIOReader] \(label) the source refused the index at \(curPosition) (status \(status)); "
                                + "going on without it", category: .demux)
                 return totalRead > 0 ? Int32(totalRead) : -1
@@ -4180,7 +4197,7 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// can go without. Only in the index pass: later a read there is the last seconds of the film. Caller holds
     /// `winCond`.
     private func isMatroskaIndexReadLocked(at offset: Int64) -> Bool {
-        heldConnectionEnabled && !isLive && indexPassActive && fileSize > 0
+        heldConnectionEnabled && !isLive && indexPassActive && fileSize > 0 && offset < fileSize
             && fileSize - offset <= SourcePrewarmPlan.maxTrailingSpanBytes
             && headSpan.starts(with: Self.matroskaMagic)
     }

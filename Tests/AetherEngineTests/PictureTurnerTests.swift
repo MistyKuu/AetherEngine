@@ -1,5 +1,6 @@
 import CoreVideo
 import Testing
+import VideoToolbox
 @testable import AetherEngine
 
 /// A film filmed upright on the software path: the frame is turned before the renderer sees it.
@@ -69,6 +70,33 @@ struct PictureTurnerTests {
         #expect(pixel[kCVImageBufferPixelAspectRatioHorizontalSpacingKey] == 45)
         #expect(pixel[kCVImageBufferPixelAspectRatioVerticalSpacingKey] == 64)
         #expect(CVBufferCopyAttachment(turned, kCVImageBufferCleanApertureKey, nil) == nil)
+    }
+
+    @Test("a session the system took away is replaced on the same frame")
+    func replacesALostSession() throws {
+        let source = frame(width: 320, height: 180, format: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        let turner = try #require(PictureTurner(clockwiseDegrees: 90))
+        #expect(corners(turner.upright(source)) == [2, 0, 3, 1])
+        turner.loseSessionForTesting()
+        #expect(corners(turner.upright(source)) == [2, 0, 3, 1])
+    }
+
+    @Test("frames that fail are shown as coded, tried ever more rarely, and turned again once it works",
+          arguments: [1, 4, 5, 29, 30, 31, 300])
+    func comesBack(_ failingFrames: Int) throws {
+        final class Fault: @unchecked Sendable { var isOn = true; var attempts = 0 }
+        let fault = Fault()
+        let source = frame(width: 320, height: 180, format: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        let turner = try #require(PictureTurner(clockwiseDegrees: 90) { session, from, to in
+            fault.attempts += 1
+            return fault.isOn ? kVTInvalidSessionErr : VTPixelRotationSessionRotateImage(session, from, to)
+        })
+        for _ in 0..<failingFrames { #expect(turner.upright(source) === source) }
+        #expect(fault.attempts <= 2 * (5 + failingFrames / 30))
+        fault.isOn = false
+        let waited = (1...31).first { _ in turner.upright(source) !== source }
+        #expect(waited != nil && waited! <= (failingFrames < 5 ? 1 : 30), "\(String(describing: waited))")
+        #expect(turner.upright(source) !== source)
     }
 
     @Test("an upright source has no turner")

@@ -290,8 +290,9 @@ struct MatroskaSeekWithoutCuesTests {
         #expect(first.key && first.seconds == 420, "\(first)")
     }
 
-    @Test("just after a refusal a seek reads on instead of asking for further connections", arguments: [200.0, 560])
-    func readsOnAfterARefusal(_ target: Double) throws {
+    @Test("a seek reads on instead of asking for further connections, just after a refusal and as long as the film lacks its Cues",
+          arguments: [200.0, 560], [true, false])
+    func readsOnAfterARefusal(_ target: Double, justNow: Bool) throws {
         let origin = try #require(KeepAliveRangeOrigin(data: UncuedMatroska.file(), contentType: "video/x-matroska"))
         defer { origin.stop() }
         let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/film.mkv"))
@@ -300,7 +301,11 @@ struct MatroskaSeekWithoutCuesTests {
         let demuxer = Demuxer()
         try demuxer.open(url: url, profile: .playback.withHeldSourceConnection(true))
         defer { demuxer.close() }
-        OriginRequestBudget.shared.noteRefusalWitnessed(for: url)
+        if justNow {
+            OriginRequestBudget.shared.noteRefusalWitnessed(for: url)
+        } else {
+            try #require(demuxer.avioProvider as? AVIOReader).loseIndexForTesting()
+        }
         let before = origin.servedRanges.count
         #expect(demuxer.seek(to: Int64(target * 1000), streamIndex: 0))
         let first = try #require(try Self.nextVideo(demuxer))

@@ -84,6 +84,38 @@ struct MatroskaIndexBesideHeldConnectionTests {
         #expect(asked.value == (isMatroska ? 1 : refusals + 1))
     }
 
+    @Test("whatever the refusal is, the index counts as missing for as long as the film is open",
+          .timeLimit(.minutes(1)), arguments: [403, 458, 460, 509, 503, nil])
+    func everyRefusalCounts(_ status: Int?) throws {
+        let made = ThrottledOriginServer(totalSize: Self.total, patternedBody: true, head: Self.matroska, respond: { _, offset, _ in
+            guard offset >= Self.index else { return .serve206 }
+            return status.map { .status($0) } ?? .serveThenGoSilent(afterBytes: 0)
+        })
+        let server = try #require(made)
+        defer { server.stop() }
+        let (reader, url) = try opened(server, refusedBefore: false)
+        defer { reader.markClosed(); reader.close(); OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+        #expect(!reader.indexIsMissing)
+        reader.beginReadDeadline(secondsFromNow: 3)
+        #expect(read(reader, at: Self.index) < 0)
+        reader.endReadDeadline()
+        reader.endIndexPass()
+        #expect(reader.indexIsMissing)
+        #expect(OriginRequestBudget.shared.hasRefused(url))
+    }
+
+    @Test("reading past the end of the index is no refusal", .timeLimit(.minutes(1)))
+    func endOfTheIndexIsNoRefusal() throws {
+        let server = try #require(ThrottledOriginServer(totalSize: Self.total, patternedBody: true, head: Self.matroska))
+        defer { server.stop() }
+        let (reader, url) = try opened(server, refusedBefore: false)
+        defer { reader.markClosed(); reader.close(); OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+        #expect(read(reader, at: Self.index) == 4096)
+        _ = read(reader, at: Self.total)
+        #expect(!reader.indexIsMissing)
+        #expect(!OriginRequestBudget.shared.hasRefused(url))
+    }
+
     @Test("the last seconds of a Matroska film keep asking after a refusal", .timeLimit(.minutes(1)))
     func endOfTheFilmKeepsAsking() throws {
         let asked = LockedCounter()
