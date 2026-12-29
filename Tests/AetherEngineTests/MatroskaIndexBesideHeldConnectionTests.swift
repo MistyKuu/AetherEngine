@@ -106,9 +106,9 @@ struct MatroskaIndexBesideHeldConnectionTests {
     @Test("an index that did not come in time counts as missing only where the source refused before",
           .timeLimit(.minutes(1)), arguments: [(false, 1), (false, nil), (true, 1), (true, nil)])
     func silenceIsNoRefusal(_ refusedBefore: Bool, limit: Int?) throws {
-        let asked = LockedCounter()
+        let answersAgain = LockedCounter()
         let made = ThrottledOriginServer(totalSize: Self.total, patternedBody: true, head: Self.matroska, respond: { _, offset, _ in
-            offset >= Self.index && asked.next() == 1 ? .serveThenGoSilent(afterBytes: 0) : .serve206
+            offset >= Self.index && answersAgain.value == 0 ? .serveThenGoSilent(afterBytes: 0) : .serve206
         })
         let server = try #require(made)
         defer { server.stop() }
@@ -120,6 +120,7 @@ struct MatroskaIndexBesideHeldConnectionTests {
         reader.endIndexPass()
         #expect(reader.indexIsMissing == refusedBefore)
         #expect(reader.originRefusedRecently(within: 60) == refusedBefore)
+        _ = answersAgain.next()
         #expect(read(reader, at: 4096) > 0)
         #expect(read(reader, at: Self.index) == 4096)
     }
