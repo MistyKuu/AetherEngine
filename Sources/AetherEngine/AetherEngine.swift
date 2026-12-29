@@ -6270,11 +6270,13 @@ public final class AetherEngine: ObservableObject {
         // from it. Keyed on the origin rather than the load, so the subtitle side reader and any
         // later reopen of the same source are bound by it too.
         if !isCustomSource {
-            OriginRequestBudget.shared.setHostLimit(options.maxConcurrentSourceRequests, for: url)
+            OriginRequestBudget.shared.setHostLimit(
+                options.maxConcurrentSourceRequests, hasSpareConnections: options.sourceHasSpareConnections, for: url)
         } else if let ingest = customReader as? HLSLiveIngestReader {
             // AE#678: the ingest fetches from the playlist's origin, not from `aether-custom://`.
             OriginRequestBudget.shared.setHostLimit(
-                options.maxConcurrentSourceRequests, for: ingest.budgetOriginURL)
+                options.maxConcurrentSourceRequests, hasSpareConnections: options.sourceHasSpareConnections,
+                for: ingest.budgetOriginURL)
             if options.isLive {
                 ingest.setJoinCushion(LiveEdgePolicy.edgeCushion(options.liveEdgeCushionSeconds))
                 ingest.setJoinsAtPlaylistStart(options.liveJoinsAtPlaylistStart)

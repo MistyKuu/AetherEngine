@@ -10,10 +10,10 @@ struct MatroskaIndexBesideHeldConnectionTests {
     private static let index = total - 6 * 1024
     private static let matroska: [UInt8] = [0x1A, 0x45, 0xDF, 0xA3]
 
-    private func opened(_ server: ThrottledOriginServer, refusedBefore: Bool, limit: Int? = 1,
+    private func opened(_ server: ThrottledOriginServer, refusedBefore: Bool, limit: Int? = 1, spare: Bool = false,
                         stallTimeout: TimeInterval = 20) throws -> (AVIOReader, URL) {
         let url = try #require(URL(string: "http://127.0.0.1:\(server.port)/film.mkv"))
-        OriginRequestBudget.shared.setHostLimit(limit, for: url)
+        OriginRequestBudget.shared.setHostLimit(limit, hasSpareConnections: spare, for: url)
         if refusedBefore { OriginRequestBudget.shared.noteRefusalWitnessed(for: url) }
         let reader = AVIOReader(url: url, connStallTimeout: stallTimeout, heldConnection: true, backoffScale: 0.05)
         try reader.open()
@@ -103,23 +103,23 @@ struct MatroskaIndexBesideHeldConnectionTests {
         #expect(OriginRequestBudget.shared.hasRefused(url))
     }
 
-    @Test("an index that did not come in time counts as missing only where the source refused before",
-          .timeLimit(.minutes(1)), arguments: [(false, 1), (false, nil), (true, 1), (true, nil)])
-    func silenceIsNoRefusal(_ refusedBefore: Bool, limit: Int?) throws {
+    @Test("an index that did not come in time counts as missing, except on a source with spare connections that never refused",
+          .timeLimit(.minutes(1)), arguments: [(false, true), (true, true), (false, false), (true, false)])
+    func silenceIsNoRefusalWithSpareConnections(_ refusedBefore: Bool, spare: Bool) throws {
         let answersAgain = LockedCounter()
         let made = ThrottledOriginServer(totalSize: Self.total, patternedBody: true, head: Self.matroska, respond: { _, offset, _ in
             offset >= Self.total - 8 * 1024 * 1024 && answersAgain.value == 0 ? .serveThenGoSilent(afterBytes: 0) : .serve206
         })
         let server = try #require(made)
         defer { server.stop() }
-        let (reader, url) = try opened(server, refusedBefore: refusedBefore, limit: limit)
+        let (reader, url) = try opened(server, refusedBefore: refusedBefore, spare: spare)
         defer { reader.markClosed(); reader.close(); OriginRequestBudget.shared.setHostLimit(nil, for: url) }
         reader.beginReadDeadline(secondsFromNow: 3)
         #expect(read(reader, at: Self.index) < 0)
         reader.endReadDeadline()
         reader.endIndexPass()
-        #expect(reader.indexIsMissing == refusedBefore)
-        #expect(reader.originRefusedRecently(within: 60) == refusedBefore)
+        #expect(reader.indexIsMissing == (refusedBefore || !spare))
+        #expect(reader.originRefusedRecently(within: 60) == (refusedBefore || !spare))
         _ = answersAgain.next()
         #expect(read(reader, at: 4096) > 0)
         #expect(read(reader, at: Self.index) == 4096)
@@ -173,7 +173,8 @@ struct MatroskaIndexBesideHeldConnectionTests {
         #expect(waited > 4 && waited < 12, "\(waited)")
     }
 
-    @Test("a slow answer after a refusal is cut off once and then waited for", .timeLimit(.minutes(2)))
+    @Test("a slow answer after a refusal is cut off once and then waited for, on a source with spare connections",
+          .timeLimit(.minutes(2)))
     func slowAnswerAfterARefusal() throws {
         let far = Self.total / 2
         let asked = LockedCounter()
@@ -185,13 +186,51 @@ struct MatroskaIndexBesideHeldConnectionTests {
         })
         let server = try #require(made)
         defer { server.stop() }
-        let (reader, url) = try opened(server, refusedBefore: false)
+        let (reader, url) = try opened(server, refusedBefore: false, spare: true)
         defer { reader.markClosed(); reader.close(); OriginRequestBudget.shared.setHostLimit(nil, for: url) }
         let began = Date()
         #expect(read(reader, at: far) > 0)
         let waited = Date().timeIntervalSince(began)
         #expect(asked.value == 3)
         #expect(waited > 12 && waited < 20, "\(waited)")
+    }
+
+    @Test("without spare connections every silent answer after a refusal is asked for again after 5 s",
+          .timeLimit(.minutes(1)))
+    func silentAnswersWithoutSpareConnections() throws {
+        let far = Self.total / 2
+        let asked = LockedCounter()
+        let made = ThrottledOriginServer(totalSize: Self.total, patternedBody: true, respond: { _, offset, _ in
+            guard offset == far else { return .serve206 }
+            switch asked.next() {
+            case 1: return .status(509)
+            case 2, 3: return .serveThenGoSilent(afterBytes: 0)
+            default: return .serve206
+            }
+        })
+        let server = try #require(made)
+        defer { server.stop() }
+        let (reader, url) = try opened(server, refusedBefore: false)
+        defer { reader.markClosed(); reader.close(); OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+        let began = Date()
+        #expect(read(reader, at: far) > 0)
+        let waited = Date().timeIntervalSince(began)
+        #expect(asked.value == 4)
+        #expect(waited > 9 && waited < 18, "\(waited)")
+    }
+
+    @Test("a source that redirects keeps the word of the host for the address it loaded")
+    func spareConnectionsAcrossARedirect() throws {
+        let budget = OriginRequestBudget()
+        let portal = try #require(URL(string: "http://portal.example:8080/movie.mkv"))
+        let edge = try #require(URL(string: "http://edge.example:9090/movie.mkv"))
+        budget.setHostLimit(1, for: portal)
+        budget.noteRedirect(from: portal, to: edge)
+        #expect(!budget.hasSpareConnections(portal) && !budget.hasSpareConnections(edge))
+        budget.setHostLimit(1, hasSpareConnections: true, for: portal)
+        #expect(budget.hasSpareConnections(portal) && budget.hasSpareConnections(edge))
+        budget.setHostLimit(1, for: portal)
+        #expect(!budget.hasSpareConnections(portal))
     }
 }
 

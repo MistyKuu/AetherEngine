@@ -46,7 +46,8 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
 
     /// Set once the source refused the end of a Matroska film with its Cues, whatever the status was: 509, 403, 458
     /// or 460. The index stays short until this reader is gone, so a jump must not search for it later either.
-    /// No answer in time counts only on an origin that refused before: any other one is slow, not full.
+    /// No answer in time counts too, except on an origin with spare connections (`LoadOptions.sourceHasSpareConnections`)
+    /// that never refused: that one is slow, not full.
     var indexIsMissing: Bool { winCond.withLock { indexReadFailed } }
     private var indexReadFailed = false
     func loseIndexForTesting() { winCond.withLock { indexReadFailed = true } }
@@ -2988,10 +2989,12 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
             sourceByteStore?.noteReadPosition(storeReaderID, offset: position)
             applyThrottle(deliveredBytes: Int(n))
         }
-        if n < 0, OriginRequestBudget.shared.hasRefused(url) { noteRefusedIndexRead() }
+        if n < 0, silenceIsARefusal || OriginRequestBudget.shared.hasRefused(url) { noteRefusedIndexRead() }
         readByteBudget.consumed(n)
         return n
     }
+
+    private var silenceIsARefusal: Bool { !OriginRequestBudget.shared.hasSpareConnections(url) }
 
     private func noteRefusedIndexRead() {
         let refused = winCond.withLock {
@@ -3729,8 +3732,9 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
                 }
                 enteredForwardWait = true
                 forwardWaitActive = true
-                let asksAgainSoon = !isLive && !connFirstDataSeen && !askedAgainSoon
+                let asksAgainSoon = !isLive && !connFirstDataSeen
                     && originRefusedRecently(within: Self.refusalCountsSeconds)
+                    && (!askedAgainSoon || silenceIsARefusal)
                 let patience = asksAgainSoon
                     ? min(connStallTimeout, Self.firstByteAfterRefusalSeconds) : connStallTimeout
                 let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: patience), readDeadline))
@@ -4197,7 +4201,8 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// a slot this same fetch was holding, +4 s per block, with a third request on the books.
     /// An origin that refused lately sends a full account to an address that never answers. A request that still has
     /// no byte after this long is asked again; the account frees a closed connection meanwhile. Once per read
-    /// lineage: an origin that is only slow needs the full wait on the next request, or it is never heard out.
+    /// lineage where the source has spare connections: one that is only slow needs the full wait on the next request,
+    /// or it is never heard out.
     static let firstByteAfterRefusalSeconds: TimeInterval = 5
     static let refusalCountsSeconds: TimeInterval = 60
     private static let matroskaMagic = Data([0x1A, 0x45, 0xDF, 0xA3])

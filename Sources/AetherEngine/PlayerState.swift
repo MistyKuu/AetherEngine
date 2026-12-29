@@ -1406,6 +1406,13 @@ public struct LoadOptions: Sendable, Equatable {
     /// engines on one origin are bounded by this value and by what the origin refuses, nothing else.
     public var maxConcurrentSourceRequests: Int? = nil
 
+    /// The host knows that this source serves more than one connection: an account that allows several, or a server
+    /// that counts none. An answer that does not come there means a slow source. Without this it counts like a refusal,
+    /// because a full account often answers with silence instead of a status: the Cues of a Matroska film are then
+    /// missing for as long as it is open, and an answer that stays silent after a refusal is asked for again after 5 s.
+    /// Says nothing about how many requests are in flight, that is `maxConcurrentSourceRequests`.
+    public var sourceHasSpareConnections: Bool = false
+
     /// Ask the source ONCE and pull it, instead of ending the connection at the reader's window
     /// high water and asking again every 8 to 16 MB of drain (#377).
     ///
@@ -1912,6 +1919,7 @@ public struct LoadOptions: Sendable, Equatable {
         nativeSubtitlePreferredLanguages: [String] = [],
         sequentialOrigin: Bool = false,
         maxConcurrentSourceRequests: Int? = nil,
+        sourceHasSpareConnections: Bool = false,
         heldSourceConnection: Bool = false,
         declaredDurationSeconds: Double? = nil,
         probesize: Int64? = nil,
@@ -2016,6 +2024,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.nativeSubtitlePreferredLanguages = nativeSubtitlePreferredLanguages
         self.sequentialOrigin = sequentialOrigin
         self.maxConcurrentSourceRequests = maxConcurrentSourceRequests
+        self.sourceHasSpareConnections = sourceHasSpareConnections
         self.heldSourceConnection = heldSourceConnection
         self.declaredDurationSeconds = declaredDurationSeconds
         self.probesize = probesize

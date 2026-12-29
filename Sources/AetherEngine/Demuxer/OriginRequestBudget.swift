@@ -269,6 +269,9 @@ final class OriginRequestBudget: @unchecked Sendable {
         /// nil = count only. Effective ceiling (`hostLimit ?? learnedLimit`).
         var limit: Int?
         var hostLimit: Int?
+        /// `LoadOptions.sourceHasSpareConnections` of the last load. On a redirect chain it is the one of the URL the
+        /// host loaded, which is the chain's head.
+        var hasSpareConnections = false
         var learnedLimit: Int?
         var refusals = 0
         var lastRefusalAt: DispatchTime?
@@ -340,6 +343,13 @@ final class OriginRequestBudget: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return origins[headLocked(key)]?.hostLimit == 1
+    }
+
+    /// Whether the host knows that this origin serves more than one connection, so silence is no refusal.
+    func hasSpareConnections(_ url: URL) -> Bool {
+        guard let key = Self.originKey(for: url) else { return false }
+        lock.lock(); defer { lock.unlock() }
+        return origins[headLocked(key)]?.hasSpareConnections == true
     }
 
     // MARK: - Redirect chains
@@ -1171,12 +1181,13 @@ final class OriginRequestBudget: @unchecked Sendable {
     /// Host-declared ceiling for this origin. Takes precedence over anything learned, in both
     /// directions: a host that knows its provider allows one connection should not have to wait
     /// for the engine to be refused a few times to find that out.
-    func setHostLimit(_ limit: Int?, for url: URL) {
+    func setHostLimit(_ limit: Int?, hasSpareConnections: Bool = false, for url: URL) {
         guard let raw = Self.originKey(for: url) else { return }
         lock.lock()
         let key = headLocked(raw)
         var state = origins[key] ?? OriginState()
         state.hostLimit = limit.map { max(1, $0) }
+        state.hasSpareConnections = hasSpareConnections
         state.limit = state.hostLimit ?? state.learnedLimit
         origins[key] = state
         let woken = tryGrantWaitersLocked()
