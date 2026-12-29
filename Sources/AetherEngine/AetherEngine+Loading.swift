@@ -2879,7 +2879,7 @@ extension AetherEngine {
             softwareOnlyForUpscale: sourceSoftwareOnlyForUpscale,
             softwareOnlyForVideoProcessing: sourceSoftwareOnlyForVideoProcessing,
             softwareOnlyForEightBitPQ: sourceSoftwareOnlyForEightBitPQ,
-            drawnForItsTurn: sourceVideoTurn != nil && !VideoTurnSignal.isDoneByAVPlayerInHLS)
+            softwareOnlyForItsTurn: sourceSoftwareOnlyForItsTurn)
         host.followsAbsentAudio = !(customReader is LiveIngestSourceInfo)
         host.onLiveAudioAnswer = { [weak self, weak host] answer in
             guard let self, let host, self.softwareHost === host else { return }

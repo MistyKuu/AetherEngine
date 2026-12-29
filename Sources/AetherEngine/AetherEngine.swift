@@ -895,6 +895,9 @@ public final class AetherEngine: ObservableObject {
     /// The routing sent this session to software only because tvOS shows 8-bit HEVC under PQ without its chroma.
     var sourceSoftwareOnlyForEightBitPQ = false
 
+    /// The routing would have played this session natively, and only the turn of the picture took it to software.
+    var sourceSoftwareOnlyForItsTurn = false
+
     /// Whether the loaded source's Dolby Vision has a base layer `LoadOptions.dolbyVisionHandling =
     /// .baseLayerOnly` can present (`VideoRoutingPolicy.dolbyVisionBaseLayerIsPresentable`), decided
     /// on the probe stream for the same reason as `sourceDVBLCompatID`: a correction that turns the
@@ -7950,6 +7953,7 @@ public final class AetherEngine: ObservableObject {
                     opensProfile5: sourceOpensProfile5InSoftware)
             } ?? false) {
             useSoftwarePath = route.drawnByEngine
+            sourceSoftwareOnlyForItsTurn = route.drawnByEngine
             interlaceRouteReceiverAtLoad = route.receiverAtLoad
             EngineLog.emit("[AetherEngine] the film asks for a turn of \(detectedVideoTurn ?? 0) degrees, which AVPlayer "
                            + "does not do for HLS here: \(route.drawnByEngine ? "software host" : "native all the same, a receiver shows the video")",
@@ -9698,6 +9702,7 @@ public final class AetherEngine: ObservableObject {
         sourceVideoProcessingDisabled = nil
         sourceSoftwareOnlyForVideoProcessing = false
         sourceSoftwareOnlyForEightBitPQ = false
+        sourceSoftwareOnlyForItsTurn = false
         sourceVideoProcessingFrameRate = nil
         sourceDolbyVisionRPUProfile = nil
         sourceDolbyVisionRPUMissing = false
