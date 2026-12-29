@@ -305,6 +305,7 @@ struct MatroskaSeekWithoutCuesTests {
         #expect(demuxer.seek(to: Int64(target * 1000), streamIndex: 0))
         let first = try #require(try Self.nextVideo(demuxer))
         #expect(first.seconds <= target && first.seconds > 0, "\(first)")
+        #expect(!demuxer.matroskaIndexHasHoles, "the search ran")
         #expect(origin.servedRanges.count - before <= 1, "\(origin.servedRanges.count - before) requests")
     }
 
