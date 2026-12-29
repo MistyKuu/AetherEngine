@@ -7,6 +7,7 @@
 > - a live program behind a clock step may change its AAC format or its HEVC settings, or have no sound, and a new sound codec on the same stream asks the host for a fresh session (`LiveFormatChange.swift`, `HLSSegmentProducer.swift`);
 > - a host may turn off the wait for a connect backlog at a live start, `LoadOptions.liveJoinWaitsForBacklog` (`PlayerState.swift`, `AetherEngine+Loading.swift`);
 > - a film whose file asks for a quarter turn is turned on the software path too, frame by frame (`PictureTurner.swift`, `SoftwarePlaybackHost.swift`);
+> - a Matroska film without Cues whose source refused a connection just now is read on through the open one, instead of being searched over new connections (`Demuxer+MatroskaClusterSeek.swift`, `AVIOReader.swift`);
 > - a live recording keeps one timeline across clock steps (`RecordingTimeline.swift`);
 > - a source that repeats itself is opened again at most three times in five minutes (`ReplayReopenBudget.swift`).
 >
