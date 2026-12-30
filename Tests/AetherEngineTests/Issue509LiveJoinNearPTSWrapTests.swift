@@ -94,4 +94,11 @@ struct Issue509LiveJoinNearPTSWrapTests {
         #expect(HLSSegmentProducer.pinnedFirstTfdtPts(
             actualFirstDts: 1_000, desiredTfdtPts: 48_128, planAnchorPts: 90_000) == 0)
     }
+
+    @Test("a live source that is opened again goes on where the session is, whatever its clock says",
+          arguments: [Int64(1_386_000), 0, 3_825_000, 7_506_000, -45_000])
+    func liveReopenKeepsTheAxis(clock: Int64) {
+        #expect(HLSSegmentProducer.pinnedFirstTfdtPts(
+            actualFirstDts: clock, desiredTfdtPts: 3_825_000, planAnchorPts: 0, isLive: true) == 3_825_000)
+    }
 }

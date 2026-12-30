@@ -1115,7 +1115,7 @@ extension HLSVideoEngine {
                 baseIndex: nextIndex,
                 liveReopenOutputEndSeconds: outputEnd
             )
-            newProd.continueLiveReplayHistory(from: failed)
+            newProd.continueLive(from: failed)
             newProd.firstSegmentDiscontinuous = true
             let newEpoch = newProd.epoch
             newProd.onVideoShiftKnown = { [weak self] shiftPts, _, _ in
@@ -1568,7 +1568,7 @@ extension HLSVideoEngine {
                 baseIndex: nextIndex,
                 liveReopenOutputEndSeconds: outputEnd
             )
-            newProd.continueLiveReplayHistory(from: failedProducer)
+            newProd.continueLive(from: failedProducer)
             if let ingest = freshReader as? LiveIngestSourceInfo { newProd.liveIngest = ingest }
             // Fresh connection joins the broadcast at "now"; source clock jumps, so the seam carries #EXT-X-DISCONTINUITY. Shift handoff deferred to seam to avoid jumping the host clock while pre-loss content is on screen.
             newProd.firstSegmentDiscontinuous = true

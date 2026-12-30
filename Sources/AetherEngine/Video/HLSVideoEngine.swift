@@ -4978,7 +4978,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             self.onLiveAudioStreamChanged?(stream, chosen, prod.sourceAudioTracks)
         }
         if liveStallClocksLifted { prod.sourceStarvationTimeoutSeconds = 600 }
-        prod.playsRepeatedMedia = replayReopens.isSpent(now: ProcessInfo.processInfo.systemUptime)
+        prod.reopeningHasNotHelped = replayReopens.isSpent(now: ProcessInfo.processInfo.systemUptime)
         prod.onFirstHDR10PlusDetected = { [weak self] in
             self?.notifyHDR10PlusOnce()
         }

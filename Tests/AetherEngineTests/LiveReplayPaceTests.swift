@@ -15,11 +15,47 @@ struct LiveReplayPaceTests {
         return nil
     }
 
-    @Test("the pace of live is seen after a second, also behind a lead of two seconds")
+    @Test("the pace of live is seen after two seconds, also behind a lead of two seconds")
     func live() {
-        #expect(livesAt(pace: 1) == 1)
-        #expect(livesAt(pace: 1, lead: 2) == 1)
+        #expect(livesAt(pace: 1) == 2)
+        #expect(livesAt(pace: 1, lead: 2) == 2)
         #expect(livesAt(pace: 1.9) != nil)
+    }
+
+    /// A repeat of 6 s that comes in blocks of `block` seconds, `pace` times as fast as live, and begins `inside` the
+    /// first block. Behind `pauseAt` the line is silent for `pause` seconds.
+    private func livesInBlocks(pace: Double, block: Double, inside: Double, pauseAt: Double = .infinity, pause: Double = 0) -> Bool {
+        var check = LiveReplayPace()
+        for picture in 0..<150 {
+            let media = Double(picture) / 25
+            let arrives = ((inside + media) / block).rounded(.down) * block / pace
+            let now = arrives >= pauseAt ? arrives + pause : arrives
+            if check.isLive(mediaSeconds: media, restSeconds: 6 - media, now: now) { return true }
+        }
+        return false
+    }
+
+    @Test("blocks of a second and a half on a line three times as fast as live are no pace of live, wherever the repeat begins",
+          arguments: [0, 0.3, 0.7, 1.1, 1.4])
+    func blocks(inside: Double) {
+        #expect(!livesInBlocks(pace: 3, block: 1.5, inside: inside))
+    }
+
+    @Test("one silence of a line five times as fast as live is no pace of live either",
+          arguments: [0, 0.2, 0.3, 0.6, 0.9], [1.0, 1.2, 1.9, 2.5])
+    func pause(at: Double, seconds: Double) {
+        for inside in [0, 0.7, 1.4] {
+            #expect(!livesInBlocks(pace: 5, block: 1.5, inside: inside, pauseAt: at, pause: seconds))
+        }
+    }
+
+    @Test("a slow stretch counts from its beginning after a fast one")
+    func inARow() {
+        var check = LiveReplayPace()
+        let seen = [(0.0, 0.0), (1.0, 1.0), (5.0, 2.0), (6.0, 3.0), (7.0, 4.0)].map { media, now in
+            check.isLive(mediaSeconds: media, restSeconds: 20, now: now)
+        }
+        #expect(seen == [false, false, false, false, true])
     }
 
     @Test("twice as fast as live is a source that catches up")
@@ -36,7 +72,7 @@ struct LiveReplayPaceTests {
 
     @Test("a repeat that is over in a second is waited for")
     func shortRest() {
-        #expect(livesAt(pace: 1, length: 2) == nil)
-        #expect(livesAt(pace: 1, length: 2.1) == 1)
+        #expect(livesAt(pace: 1, length: 3) == nil)
+        #expect(livesAt(pace: 1, length: 3.1) == 2)
     }
 }

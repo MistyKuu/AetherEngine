@@ -9,6 +9,9 @@ struct LiveReplayPace {
     /// Less than this many times faster than live is live. A server may send its first seconds ahead.
     static let minimumPace = 2.0
     static let windowSeconds: TimeInterval = 1
+    /// Windows in a row. The reader hands over what has come in blocks of 256 KB, seconds of a thin channel: a
+    /// window that begins inside one, or that a line falls silent in, is slow on any line. The next one is not.
+    static let windowsInARow = 2
     /// A repeat that ends this soon is waited for all the same.
     static let shortRestSeconds = 1.0
 
@@ -19,8 +22,9 @@ struct LiveReplayPace {
     }
 
     private var window: (began: TimeInterval, mediaSeconds: Double)?
+    private var slowWindows = 0
 
-    mutating func reset() { window = nil }
+    mutating func reset() { self = Self() }
 
     /// One repeated picture at `mediaSeconds` of the source clock, with `restSeconds` of the repeat still to come.
     /// Whether the repeat comes at the pace of live.
@@ -32,6 +36,8 @@ struct LiveReplayPace {
         let passed = now - window.began
         guard passed >= Self.windowSeconds else { return false }
         self.window = (now, mediaSeconds)
-        return Self.isLive(mediaSeconds: mediaSeconds - window.mediaSeconds, passedSeconds: passed) && restSeconds > Self.shortRestSeconds
+        let isSlow = Self.isLive(mediaSeconds: mediaSeconds - window.mediaSeconds, passedSeconds: passed)
+        slowWindows = isSlow ? slowWindows + 1 : 0
+        return slowWindows >= Self.windowsInARow && restSeconds > Self.shortRestSeconds
     }
 }

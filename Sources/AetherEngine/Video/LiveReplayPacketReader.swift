@@ -38,8 +38,10 @@ final class LiveReplayPacketReader: @unchecked Sendable {
     private let context: LiveReplayContext?
     private var seenReconnect: Date?
     private var replayPace = LiveReplayPace()
-    /// The source airs the same clip from its beginning on every connection. It is played as it comes.
+    /// The source airs the same clip from its beginning on every connection. It is played as it comes until there is
+    /// new media.
     private var repeatsAtLivePace = false
+    private var sourceRounds = LiveSourceRounds()
     private let uptime: () -> TimeInterval
 
     /// `reconnectedAt` says when the source's connection was last replaced.
@@ -78,6 +80,7 @@ final class LiveReplayPacketReader: @unchecked Sendable {
         programReplay.reset()
         videoProgress = VideoPacketProgress()
         repeatsAtLivePace = false
+        sourceRounds = LiveSourceRounds()
     }
 
     private func playRepeatAsItComes() {
@@ -266,7 +269,17 @@ final class LiveReplayPacketReader: @unchecked Sendable {
             EngineLog.emit("[VideoPacketProgress] event=gap route=software previous=\(String(format: "%.3f", gap.previous)) dts=\(String(format: "%.3f", entry.seconds)) gap=\(String(format: "%.3f", gap.seconds)) cadence=\(String(format: "%.3f", gap.cadence))", category: .swPlayback)
         }
         guardState.record(signature, sourceSeconds: entry.seconds)
-        if signature.stream == .video { videoFrontier = signature.dts }
-        else { audioFrontier = signature.dts }
+        guard signature.stream == .video else {
+            audioFrontier = signature.dts
+            return
+        }
+        videoFrontier = signature.dts
+        // A source that is stuck in the past plays on here: this route forgets everything when it opens again, and a
+        // file played in a loop would be opened at every second round.
+        let isKeyframe = (entry.packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
+        if sourceRounds.observe(seconds: entry.seconds, keyframe: isKeyframe ? signature.digest : nil,
+                                connectionReplacedAt: nil) == .newMedia {
+            repeatsAtLivePace = false
+        }
     }
 }

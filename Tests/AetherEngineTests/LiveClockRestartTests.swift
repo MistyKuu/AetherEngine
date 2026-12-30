@@ -216,6 +216,37 @@ struct LiveClockRestartTests {
         #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: 5_100_000, wantedShift: 5_000_000, leadTicks: first) < 0)
     }
 
+    /// The sound of a loop is 0.08 s longer than its picture. That much is passed over behind each step, and nothing more.
+    @Test("sound that was passed over behind a step is not passed over again behind the next")
+    func passedOverOnce() {
+        let frame: Int64 = 2_160, passedOver: Int64 = 7_200, loop: Int64 = 900_000
+        var shift: Int64 = 2_826_000
+        for _ in 0..<8 {
+            let lastDts: Int64 = 6_433_018
+            let before = shift
+            // The first packet behind the step is fed, then the picture steps too and says how much is too much.
+            shift = HLSSegmentProducer.fedBridgeShift(dts: 5_527_978, lastDts: lastDts, oldShift: shift, durationTicks: frame)
+            #expect(shift == before - loop - passedOver)
+            shift = HLSSegmentProducer.fedBridgeShift(
+                dts: 5_527_978 + frame + passedOver, lastDts: 5_527_978, oldShift: shift, durationTicks: frame)
+            #expect(shift == before - loop)
+        }
+    }
+
+    @Test("without a gap a packet keeps its shift")
+    func fedShiftWithoutAGap() {
+        #expect(HLSSegmentProducer.fedBridgeShift(dts: 12_160, lastDts: 10_000, oldShift: -500, durationTicks: 2_160) == -500)
+    }
+
+    @Test("behind a step back of ten seconds the old clock's last sound is not the first of the new one")
+    func oldSoundBehindAStep() {
+        let step: Int64 = 900_000
+        for (audio, isNew) in [(Int64(5_526_000), true), (5_975_999, true), (5_976_000, false), (6_420_000, false)] {
+            #expect(HLSSegmentProducer.isPastStep(audioDts: audio, target: 5_526_000, stepTicks: step) == isNew)
+        }
+        #expect(HLSSegmentProducer.isPastStep(audioDts: 9_000_000, target: 5_526_000, stepTicks: 0))
+    }
+
     @Test("sound one 33-bit wrap from the picture has a clock of its own where discontinuities are announced")
     func announcedWrap() {
         let tb = AVRational(num: 1, den: 90_000), wrap: Int64 = 8_589_934_592

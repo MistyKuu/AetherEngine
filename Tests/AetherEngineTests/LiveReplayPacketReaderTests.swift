@@ -83,6 +83,38 @@ struct LiveReplayPacketReaderTests {
         #expect(throws: LiveReplayPacketReader.Failure.self) { try secondLoop(pace: 10) }
     }
 
+    /// What is shown of stretches of a source with a time step of 0.1 s, each sent `pace` times as fast as live. Every
+    /// picture differs, and one in five is a keyframe.
+    private func shown(_ stretches: [(range: Range<Int64>, pace: Double)]) throws -> [Int64] {
+        var now = 0.0
+        var input = stretches.flatMap { stretch in packets(stretch.range).map { ($0, stretch.pace) } }[...]
+        let source = LiveReplayPacketReader(videoIndex: 0, audioIndex: 1, videoTimeBase: 0.1, audioTimeBase: 0.1, uptime: { now })
+        var pictures: [Int64] = []
+        while let packet = try source.read(from: {
+            guard let (sample, pace) = input.popFirst() else { return nil }
+            now += 0.05 / pace
+            let packet = try #require(av_packet_alloc())
+            #expect(av_new_packet(packet, 2) == 0)
+            packet.pointee.stream_index = sample.stream
+            packet.pointee.pts = sample.time; packet.pointee.dts = sample.time
+            packet.pointee.data[0] = UInt8(sample.time % 256); packet.pointee.data[1] = UInt8(sample.time / 256)
+            if sample.stream == 0, sample.time % 5 == 0 { packet.pointee.flags |= AV_PKT_FLAG_KEY }
+            return packet
+        }) {
+            if packet.pointee.stream_index == 0 { pictures.append(packet.pointee.dts) }
+            var owned: UnsafeMutablePointer<AVPacket>? = packet
+            av_packet_free(&owned)
+        }
+        return pictures
+    }
+
+    @Test("behind new media a repeat is left out again, also when the one before it was played")
+    func filterComesBack() throws {
+        let slow = try shown([(0..<150, 1), (100..<300, 1), (240..<400, 10)])
+        #expect(slow == Array(0..<150) + Array(100..<400))
+        #expect(try shown([(0..<150, 1), (100..<300, 10), (240..<400, 10)]) == Array(0..<400))
+    }
+
     @Test("a damaged end in front of a new programme is left out")
     func damagedEndOfAProgramme() throws {
         let input = packets(100..<140) + [Sample(stream: 0, time: 140, byte: 9, corrupt: true)] + packets(0..<50, byte: 2)
