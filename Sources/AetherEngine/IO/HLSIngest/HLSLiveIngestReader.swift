@@ -289,6 +289,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
 
     /// AE#1221: leading segments a companion stepped over because their PMT names no audio. Touched
     /// only from the ingest task's ordered commit path.
+    let losses = LiveIngestLosses()
     private var skippedSilentLeadingSegments = 0
 
     /// AE#1221: at most this many leading segments without audio are stepped over. A bumper is a few
@@ -841,6 +842,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 // is the join: its first segment is where the stream really starts.
                 let isJoin = !sniffedFirstSegment
                 let fresh = tracker.newSegments(in: media)
+                losses.note(seconds: tracker.lastBatchSkippedSeconds)
                 if HLSPlaylistTracker.stallIsTerminal(
                     stallCount: tracker.stallCount, limit: transport.deadlines.stalledRefreshes,
                     refreshInterval: refreshInterval, segmentDurations: media.segments.map(\.duration),
@@ -1156,6 +1158,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                         continue
                     }
                     if head.isEmpty { // 404: slid out of the provider window
+                        losses.note(seconds: segment.duration)
                         onDelivered(nextToCommit - 1)
                         continue
                     }

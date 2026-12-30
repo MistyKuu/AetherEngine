@@ -25,10 +25,16 @@ struct LiveShortJumpCheck: Sendable {
     /// The shortest and the longest jump this check answers. From `longestSeconds` on the pump
     /// rebases without asking (`HLSSegmentProducer.discontinuityThresholdSeconds`).
     static let shortestSeconds = LiveTimelineFold.shortForwardSeconds
+    /// The shortest one behind an HLS ingest. A playlist is cut where its media changes, so a second between two
+    /// of its segments is a clock that stepped; on a bare transport stream it can be the streams' own spacing.
+    static let shortestIngestSeconds = 0.5
     static let longestSeconds = HLSSegmentProducer.discontinuityThresholdSeconds
     /// How close the two streams' jumps have to be in length to be the same one. They differ by the
     /// streams' packet spacing and by how far apart the two stood in the file.
-    static let sameJumpToleranceSeconds = LiveTimelineFold.adoptToleranceSeconds
+    /// Never more than half the jump, or a stream that did not jump at all would pass for one that did.
+    static func sameJumpTolerance(_ seconds: Double) -> Double {
+        min(LiveTimelineFold.adoptToleranceSeconds, seconds / 2)
+    }
     /// How far the other stream plays on, without a jump, before the gap counts as the first one's alone.
     static let playedOnSeconds = LiveTimelineFold.lossEvidenceSeconds
     /// How far the stream that jumped runs on while the other one says nothing before the wait ends. That one
@@ -39,11 +45,12 @@ struct LiveShortJumpCheck: Sendable {
     static let maximumLookaheadPackets = 512
     static let maximumPacketsRead = 4096
 
-    static func isShortJump(_ seconds: Double) -> Bool {
-        seconds >= shortestSeconds && seconds < longestSeconds
+    static func isShortJump(_ seconds: Double, shortest: Double = shortestSeconds) -> Bool {
+        seconds >= shortest && seconds < longestSeconds
     }
 
     private let jumpSeconds: Double
+    private let shortest: Double
     private let jumpedFrom: Double
     private var otherStartedAt: Double
     private var otherNewest: Double
@@ -53,8 +60,10 @@ struct LiveShortJumpCheck: Sendable {
     /// of the other stream when it did (`.nan` when that stream has not delivered yet).
     /// `jumpedFromSeconds` is where the first stream stood before its jump. Broadcast streams send the
     /// picture a second or more ahead of its sound, and the sound up to that point is no playing on.
-    init(jumpSeconds: Double, otherStreamSeconds: Double, jumpedFromSeconds: Double) {
+    init(jumpSeconds: Double, otherStreamSeconds: Double, jumpedFromSeconds: Double,
+         shortest: Double = Self.shortestSeconds) {
         self.jumpSeconds = jumpSeconds
+        self.shortest = shortest
         jumpedFrom = jumpedFromSeconds
         otherStartedAt = otherStreamSeconds
         otherNewest = otherStreamSeconds
@@ -77,7 +86,32 @@ struct LiveShortJumpCheck: Sendable {
         }
         let step = seconds - otherNewest
         otherNewest = seconds
-        if Self.isShortJump(step), abs(step - jumpSeconds) < Self.sameJumpToleranceSeconds { return .bothStreams }
+        if step >= shortest, abs(step - jumpSeconds) < Self.sameJumpTolerance(jumpSeconds) {
+            return .bothStreams
+        }
         return seconds - max(otherStartedAt, jumpedFrom) >= Self.playedOnSeconds ? .oneStream : .undecided
+    }
+}
+
+/// Pairs the two streams across a forward jump that lies on `longestSeconds` itself. Picture and sound step by
+/// their own packet spacing more or less, so a clock that jumps ten seconds is 10.04 s in one and 9.98 s in
+/// the other: one is rebased without asking and the other is a short jump nobody makes behind it. Left at
+/// that, sound and picture drift apart by the whole jump, every time.
+struct LiveLongJumpPair: Sendable {
+    private var crossing: (isVideo: Bool, seconds: Double)?
+
+    /// A stream was rebased over `seconds` ahead. The other one is still to come, unless it went first.
+    mutating func rebased(seconds: Double, isVideo: Bool) {
+        let closesPair = crossing?.isVideo == isVideo
+        crossing = closesPair || seconds < LiveShortJumpCheck.shortestIngestSeconds ? nil : (!isVideo, seconds)
+    }
+
+    /// Whether the short jump of `seconds` is this stream's side of the long one the other stream was rebased
+    /// over. Two short sides are `LiveShortJumpCheck`'s.
+    mutating func isOtherSide(seconds: Double, isVideo: Bool) -> Bool {
+        guard let other = crossing, other.isVideo == isVideo, other.seconds >= LiveShortJumpCheck.longestSeconds,
+              abs(other.seconds - seconds) < LiveShortJumpCheck.sameJumpTolerance(seconds) else { return false }
+        crossing = nil
+        return true
     }
 }

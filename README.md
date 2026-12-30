@@ -1,4 +1,4 @@
-> **This is a modified copy, not the original project.** IPTV Deck ships this branch (`iptv-deck/8.0.0-pre`). It is AetherEngine's `main` at [`010a046b`](https://github.com/superuser404notfound/AetherEngine/tree/010a046b0) (28 December 2026, after 7.87.0) with these changes, made between 24 and 29 December 2026:
+> **This is a modified copy, not the original project.** IPTV Deck ships this branch (`iptv-deck/8.0.0-pre`). It is AetherEngine's `main` at [`010a046b`](https://github.com/superuser404notfound/AetherEngine/tree/010a046b0) (28 December 2026, after 7.87.0) with these changes, made between 24 and 30 December 2026:
 >
 > - an MPEG-TS stream of sections whose packets come before the table no longer holds the stream analysis (`SectionStreamPark.swift`);
 > - a live sound track that is announced but silent does not hold the first picture, and is taken when it speaks (`SilentAudioWait.swift`, `AetherEngine+LiveSilentAudio.swift`);
@@ -10,6 +10,8 @@
 > - a Matroska film without Cues whose source refused a connection just now is read on through the open one, instead of being searched over new connections (`Demuxer+MatroskaClusterSeek.swift`, `AVIOReader.swift`);
 > - on a source that refused a request in this process, the Cues of a Matroska film are asked for beside the held connection, the first refusal of them, whatever its status, ends the search and counts for as long as the film is open, and an answer that stays silent after a refusal is given 5 s instead of 20; where the host knows of spare connections, `LoadOptions.sourceHasSpareConnections`, silence without an earlier refusal does not count and the 5 s hold once per read (`AVIOReader.swift`, `OriginRequestBudget.swift`, `PlayerState.swift`);
 > - a live recording keeps one timeline across clock steps (`RecordingTimeline.swift`);
+> - a live HLS source whose clock jumps 0.5 to 10 s ahead leaves no hole, announced or not, as upstream already does for MPEG-TS from 2 s; a segment the ingest could not fetch still does (`LiveIngestLosses.swift`, `LiveShortJumpCheck.swift`, `HLSSegmentProducer.swift`);
+> - a clock that jumps about 10 s, more in one stream and less in the other, moves both (`LiveShortJumpCheck.swift`);
 > - a source that repeats itself is opened again at most three times in five minutes (`ReplayReopenBudget.swift`).
 >
 > The license is the same as the original's (`LICENSE`). Please report problems with the engine to the original project, and problems with this branch to IPTV Deck (https://iptv-deck.com).

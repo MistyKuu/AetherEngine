@@ -816,6 +816,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// AE#996: the source is a segmented live stream (HLS ingest) whose clock may legitimately
     /// restart at an announced discontinuity. Set by the session before `start()`.
     var sourceAnnouncesDiscontinuities = false
+    /// What the HLS ingest behind this producer could not deliver, nil for every other source. Set by the
+    /// session before `start()`.
+    var ingestLosses: LiveIngestLosses?
+    /// The jump one stream made over lost media: the other stream's jump of that length is the same hole.
+    private var lostMediaJumpSeconds: Double?
+    private var longJumpPair = LiveLongJumpPair()
     /// When this session may give itself back over lost sound. Set by the engine before the start.
     var audioLossSpacing = LiveAudioLossSpacing()
 
@@ -3973,21 +3979,43 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Audit SEG-104 for the read-ahead of `otherStreamMakesShortJump`: it can park on the network too, and a stop
     /// that landed meanwhile means the session has replaced this pump. The packet that jumped is not its to act on.
     private func stoppedDuringReadAhead(jumpSeconds: Double) -> Bool {
-        LiveShortJumpCheck.isShortJump(jumpSeconds) && checkShouldStop()
+        LiveShortJumpCheck.isShortJump(jumpSeconds, shortest: shortestShortJump) && checkShouldStop()
+    }
+
+    private var shortestShortJump: Double {
+        ingestLosses == nil ? LiveShortJumpCheck.shortestSeconds : LiveShortJumpCheck.shortestIngestSeconds
+    }
+
+    private func leavesLostMediaOpen(_ jumpSeconds: Double) -> Bool {
+        if let lost = lostMediaJumpSeconds {
+            lostMediaJumpSeconds = nil
+            if abs(lost - jumpSeconds) < LiveShortJumpCheck.sameJumpTolerance(jumpSeconds) { return true }
+        }
+        guard let ingestLosses, ingestLosses.explains(jumpSeconds: jumpSeconds) else { return false }
+        lostMediaJumpSeconds = jumpSeconds
+        EngineLog.emit(
+            "[HLSSegmentProducer] forward jump of \(String(format: "%.2f", jumpSeconds))s: the ingest lost "
+            + "that media, the hole stays", category: .session)
+        return true
     }
 
     /// Whether the other stream makes the forward jump of `jumpSeconds` this stream just made
     /// (`LiveShortJumpCheck`). The pump cannot take a rebase back once it has written the packet, so
     /// the answer is read ahead: the packets stay queued and reach the pump in their order.
     ///
-    /// Only for a live source with one clock and no announced discontinuities, with sound. A jump of
+    /// Only for a live source with one clock, with sound. An HLS ingest is asked too: its playlist can
+    /// announce such a jump and most IPTV playlists do not. There a jump the ingest knows it lost media
+    /// under stays a hole, so the viewer keeps the distance to the edge that the next loss needs. A jump of
     /// `discontinuityThresholdSeconds` or more never gets here: it is rebased as before.
     private func otherStreamMakesShortJump(_ jumpSeconds: Double, isVideo: Bool) -> Bool {
-        guard isLive, !sourceAnnouncesDiscontinuities, sideAudioDemuxer == nil, let audio = audioConfig,
-              LiveShortJumpCheck.isShortJump(jumpSeconds) else { return false }
+        guard isLive, sideAudioDemuxer == nil, let audio = audioConfig,
+              LiveShortJumpCheck.isShortJump(jumpSeconds, shortest: shortestShortJump) else { return false }
+        if longJumpPair.isOtherSide(seconds: jumpSeconds, isVideo: isVideo) { return true }
+        guard !sourceAnnouncesDiscontinuities || ingestLosses != nil,
+              !leavesLostMediaOpen(jumpSeconds) else { return false }
         if let awaited = shortJumpAwaitedSeconds {
             shortJumpAwaitedSeconds = nil
-            if abs(awaited - jumpSeconds) < LiveShortJumpCheck.sameJumpToleranceSeconds { return true }
+            if abs(awaited - jumpSeconds) < LiveShortJumpCheck.sameJumpTolerance(jumpSeconds) { return true }
         }
         let audioTb = audio.sourceTimeBase
         let otherTbSeconds = isVideo
@@ -4000,7 +4028,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
             otherStreamSeconds: otherNewest == Int64.min ? .nan : Double(otherNewest) * otherTbSeconds,
             jumpedFromSeconds: isVideo
                 ? Double(lastVideoSourceDts) * sourceVideoTbSeconds
-                : Double(lastAudioSourceDts) * Double(audioTb.num) / Double(max(audioTb.den, 1)))
+                : Double(lastAudioSourceDts) * Double(audioTb.num) / Double(max(audioTb.den, 1)),
+            shortest: shortestShortJump)
         var index = 0, ofThisPair = 0
         // Other audio streams stay readable beside the played one and must not use up the limit.
         while ofThisPair < LiveShortJumpCheck.maximumLookaheadPackets, index < LiveShortJumpCheck.maximumPacketsRead {
@@ -5074,6 +5103,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             exitReason = .sourceReplay
                             break readLoop
                         }
+                        longJumpPair.rebased(seconds: Double(jumpTicks) * sourceVideoTbSeconds, isVideo: true)
                         // Behind a short jump ahead, what the guard holds was read past it (`otherStreamMakesShortJump`).
                         resetLiveReplayGuardAtSeam(isVideoSeam: true, holdsNewPictures: jumpTicks > 0
                             && Double(jumpTicks) * sourceVideoTbSeconds < Self.discontinuityThresholdSeconds)
@@ -5200,6 +5230,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             exitReason = .sourceReplay
                             break readLoop
                         }
+                        longJumpPair.rebased(seconds: Double(jumpTicks) * av_q2d(tb), isVideo: false)
                         resetLiveReplayGuardAtSeam(isVideoSeam: false)
                         if pendingAudioShiftOverride != nil {
                             EngineLog.emit(

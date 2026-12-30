@@ -1258,6 +1258,7 @@ extension AetherEngine {
             sessionCacheFreeReserveBytes: loadedOptions.sessionCacheFreeReserveBytes,
             videoTranscode: videoTranscode
         )
+        session.liveIngestLosses = liveIngest?.losses
         session.transcodeDeinterlace = DeinterlaceConfig(
             mode: loadedOptions.deinterlaceMode, fieldRate: loadedOptions.deinterlaceFieldRate,
             decomb: loadedOptions.deinterlaceDecomb)
