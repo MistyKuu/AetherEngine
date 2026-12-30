@@ -26,4 +26,27 @@ struct LiveBridgeDriftTests {
         // One AAC frame is 23 ms.
         #expect(late.allSatisfy { abs($0) < 0.012 }, "\(late)")
     }
+
+    /// The fixture without the packets of `lost`, in seconds of its 32.
+    private func program(without lost: [ClosedRange<Double>]) throws -> [UInt8] {
+        let bytes = [UInt8](try LongGOPTransportStreamFixture.data())
+        var out: [UInt8] = []
+        for at in stride(from: 0, to: bytes.count - 187, by: 188) {
+            let second = Double(at) / Double(bytes.count) * 32
+            if !lost.contains(where: { $0.contains(second) }) { out += bytes[at..<(at + 188)] }
+        }
+        return out
+    }
+
+    @Test("lost media do not bring the sound forward", arguments: [[12.0...13.2], [12.0...13.2, 16.0...17.0], [12.0...15.0]])
+    func losses(lost: [ClosedRange<Double>]) async throws {
+        let late = try await BridgeClockProbe.lateness(in: program(without: lost))
+        let last = try #require(late.last)
+        // A loss of three seconds is closed in both streams, so its sound comes earlier by as much as the picture.
+        if lost.contains(where: { $0.upperBound - $0.lowerBound > 2 }) {
+            #expect(last < -2, "\(last)")
+        } else {
+            #expect(abs(last) < 0.1, "\(last)")
+        }
+    }
 }

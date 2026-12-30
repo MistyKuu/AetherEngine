@@ -1579,6 +1579,9 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// transcode respawn (re-serves from byte 0 on re-GET, invisible at byte level).
     /// Demux-thread-only (AVIO callback executes synchronously inside av_read_frame).
     private(set) var lastUnplannedReconnectAt: Date?
+    /// A live read has waited `LiveSilenceCut.silenceSeconds` with nothing left to hand out. Called once per
+    /// silence, on the thread that reads, with no lock held. Set before that thread starts.
+    var onLiveSilence: (() -> Void)?
     /// When reading last went over to a new connection of a live source, for whatever reason it was replaced: the
     /// source ended it, it broke, or this reader did. The new one starts where the source likes, often in the
     /// past. The request goes out while bytes of the old connection are still waiting to be read, so this answers
@@ -3137,6 +3140,7 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
         let diagDropsAtStart = staleGenDroppedBytes
         winCond.unlock()
         var enteredForwardWait = false
+        var silenceNoted = false
         defer {
             winCond.lock()
             forwardWaitActive = false
@@ -3737,6 +3741,15 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
                     && (!askedAgainSoon || silenceIsARefusal)
                 let patience = asksAgainSoon
                     ? min(connStallTimeout, Self.firstByteAfterRefusalSeconds) : connStallTimeout
+                if isLive, !silenceNoted, totalRead == 0, let onLiveSilence, patience > LiveSilenceCut.silenceSeconds {
+                    let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: LiveSilenceCut.silenceSeconds), readDeadline))
+                    winCond.unlock()
+                    diag.recordStallWait(ms: msSince(waitStart), signaled: signaled)
+                    if signaled || isReadInterrupted || isPastReadDeadline { continue }
+                    silenceNoted = true
+                    onLiveSilence()
+                    continue
+                }
                 let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: patience), readDeadline))
                 winCond.unlock()
                 diag.recordStallWait(ms: msSince(waitStart), signaled: signaled)

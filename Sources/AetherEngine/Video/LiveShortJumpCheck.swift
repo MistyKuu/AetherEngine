@@ -115,3 +115,27 @@ struct LiveLongJumpPair: Sendable {
         return true
     }
 }
+
+/// Keeps one answer for both streams where media are missing. The hole of a loss stays, and each stream meets it
+/// with its own length: 9.96 s in the sound and 10.00 s in the picture. Asked one by one, the sound kept its hole
+/// and the picture was rebased over the same loss, and the two stood ten seconds apart from there on.
+struct LiveLossPair: Sendable {
+    /// How far apart in the source the two streams may meet one loss. Broadcast streams send the picture a
+    /// second or more ahead of its sound.
+    static let sameLossSeconds = 5.0
+
+    private var awaited: (isVideo: Bool, seconds: Double, from: Double)?
+
+    /// A stream kept the hole of `seconds` it has behind the source time `from`.
+    mutating func kept(seconds: Double, from: Double, isVideo: Bool) {
+        let closesPair = awaited?.isVideo == isVideo
+        awaited = closesPair ? nil : (!isVideo, seconds, from)
+    }
+
+    /// Whether the jump of `seconds` is this stream's side of a hole the other one kept.
+    func isOtherSide(seconds: Double, from: Double, isVideo: Bool) -> Bool {
+        guard let awaited, awaited.isVideo == isVideo, seconds > 0 else { return false }
+        return abs(awaited.seconds - seconds) < LiveShortJumpCheck.sameJumpTolerance(seconds)
+            && abs(awaited.from - from) < Self.sameLossSeconds
+    }
+}

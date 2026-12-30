@@ -727,6 +727,11 @@ public final class Demuxer: @unchecked Sendable {
         (avioProvider as? AVIOReader)?.lastUnplannedReconnectAt
     }
 
+    /// See `AVIOReader.onLiveSilence`. Only a source read over the engine's own connection has one.
+    func setLiveSilenceHandler(_ handler: (() -> Void)?) {
+        (avioProvider as? AVIOReader)?.onLiveSilence = handler
+    }
+
     /// When the connection of a live source was last replaced. See `AVIOReader.liveConnectionReplacedAt`.
     var liveConnectionReplacedAt: Date? {
         (avioProvider as? AVIOReader)?.liveConnectionReplacedAt

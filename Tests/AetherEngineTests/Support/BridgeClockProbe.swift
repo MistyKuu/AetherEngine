@@ -57,6 +57,33 @@ final class BridgeClockProbe: AudioTranscodingBridge, @unchecked Sendable {
     /// Runs the native pump over `programs`, one behind the other, with the last audio stream bridged. Returns how far
     /// the sound at the end of each program is behind its picture, compared with the first program.
     static func drift(over programs: [[UInt8]]) async throws -> [Double] {
+        let run = try await run(over: programs)
+        var late: [Double] = []
+        for (k, start) in run.starts.enumerated() {
+            let next = k + 1 < run.starts.count ? run.starts[k + 1] : run.bytes
+            let last = try #require(run.fed.last { $0.byte >= start && $0.byte < next && run.times[k][$0.byte - Int64(start)] != nil })
+            late.append(last.played - (run.pictureAt[k] + (run.times[k][last.byte - Int64(start)] ?? 0)))
+        }
+        return late.map { $0 - late[0] }
+    }
+
+    /// How far every sound packet of one program is behind its own time, compared with the first one.
+    static func lateness(in program: [UInt8]) async throws -> [Double] {
+        let run = try await run(over: [program])
+        let late = run.fed.compactMap { fed in run.times[0][fed.byte].map { fed.played - $0 } }
+        let first = try #require(late.first)
+        return late.map { $0 - first }
+    }
+
+    private struct Run {
+        let fed: [(byte: Int64, played: Double)]
+        let starts: [Int]
+        let pictureAt: [Double]
+        let times: [[Int64: Double]]
+        let bytes: Int
+    }
+
+    private static func run(over programs: [[UInt8]]) async throws -> Run {
         let frame = 0.04
         var starts: [Int] = [], pictureAt: [Double] = [], times: [[Int64: Double]] = []
         var bytes = 0, picture = 0.0
@@ -109,13 +136,7 @@ final class BridgeClockProbe: AudioTranscodingBridge, @unchecked Sendable {
         producer.onPumpFinished = { _ in end.set() }
         producer.start()
         try await waitFor { end.isSet }
-        var late: [Double] = []
-        for (k, start) in starts.enumerated() {
-            let next = k + 1 < starts.count ? starts[k + 1] : bytes
-            let last = try #require(probe.fed.last { $0.byte >= start && $0.byte < next && times[k][$0.byte - Int64(start)] != nil })
-            late.append(last.played - (pictureAt[k] + (times[k][last.byte - Int64(start)] ?? 0)))
-        }
-        return late.map { $0 - late[0] }
+        return Run(fed: probe.fed, starts: starts, pictureAt: pictureAt, times: times, bytes: bytes)
     }
 
     private final class Ended: @unchecked Sendable {
