@@ -289,7 +289,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
 
     /// AE#1221: leading segments a companion stepped over because their PMT names no audio. Touched
     /// only from the ingest task's ordered commit path.
-    let losses = LiveIngestLosses()
+    private let losses = LiveIngestLosses()
     let joinDownload = LiveJoinDownload()
     private var skippedSilentLeadingSegments = 0
 
@@ -714,6 +714,17 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         return Int32(n)
     }
 
+    private func noteLoss() {
+        let place = fifo.place
+        losses.note(beforeByte: place.byte, segment: place.segmentsWritten)
+    }
+
+    func leftMediaOut(after previous: Int64, upTo next: Int64) -> Bool {
+        let place = fifo.place
+        return place.segmentsWritten > 0
+            ? losses.lieAt(segmentsRead: place.segmentsRead) : losses.lie(after: previous, upTo: next)
+    }
+
     public func seek(offset: Int64, whence: Int32) -> Int64 {
         -1 // forward-only, unknown length; reject including AVSEEK_SIZE
     }
@@ -843,7 +854,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 // is the join: its first segment is where the stream really starts.
                 let isJoin = !sniffedFirstSegment
                 let fresh = tracker.newSegments(in: media)
-                losses.note(seconds: tracker.lastBatchSkippedSeconds)
+                if tracker.lastBatchSkippedSegments { noteLoss() }
                 if HLSPlaylistTracker.stallIsTerminal(
                     stallCount: tracker.stallCount, limit: transport.deadlines.stalledRefreshes,
                     refreshInterval: refreshInterval, segmentDurations: media.segments.map(\.duration),
@@ -1159,7 +1170,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                         continue
                     }
                     if head.isEmpty { // 404: slid out of the provider window
-                        losses.note(seconds: segment.duration)
+                        noteLoss()
                         onDelivered(nextToCommit - 1)
                         continue
                     }
