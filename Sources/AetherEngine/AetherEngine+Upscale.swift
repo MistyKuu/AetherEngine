@@ -106,6 +106,8 @@ extension AetherEngine {
             bitstreamsTrack: bitstreamPassthroughCandidate(audioSourceStreamIndex: audioSourceStreamIndex),
             hostAskedForSoftware: loadedOptions.preferredDecodePath == .software)
         if upscalerHoldsSoftwarePath != holds { upscalerHoldsSoftwarePath = holds }
+        let interlaceHolds = interlaceRouteReceiverAtLoad == false && loadedOptions.preferredDecodePath != .software
+        if interlaceHoldsSoftwarePath != interlaceHolds { interlaceHoldsSoftwarePath = interlaceHolds }
     }
 
     /// Connects the stage `host`'s load built to `activeUpscale`. The host's load can already have run it

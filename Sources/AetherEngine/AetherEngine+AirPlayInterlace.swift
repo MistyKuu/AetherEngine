@@ -68,6 +68,7 @@ extension AetherEngine {
 
     func recheckInterlaceRouteForAirPlayReceiver() {
         #if os(iOS)
+        guard airPlayReceiverMovesSession else { return }
         let receiverNow = Self.airPlayVideoReceiverHoldsRoute(
             wirelessAirPlayRoute: Self.isWirelessAirPlayRoute(),
             receiverShowsVideo: airPlayReceiverShowsVideo)

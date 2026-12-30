@@ -1113,6 +1113,10 @@ public final class AetherEngine: ObservableObject {
     /// type. See `setAirPlayReceiverShowsVideo(_:)`.
     private(set) var airPlayReceiverShowsVideo = false
 
+    /// iOS: whether the engine reloads a session by itself when a video receiver takes or leaves the route (AE#1070).
+    /// A host that opens its sources again itself, because an address of its own is good for one opening, turns it off.
+    public var airPlayReceiverMovesSession = true
+
     /// Tell the engine whether the AirPlay receiver the viewer picked shows video. While one does, a
     /// Profile 7 FEL source loads on the native route (8.1 where the display takes Dolby Vision, the
     /// enhancement layer is lost) so the receiver gets a picture: the dual-layer route draws into a local
@@ -1630,6 +1634,11 @@ public final class AetherEngine: ObservableObject {
     /// needs the native path there: turn the options off through `reloadAtCurrentPosition(applying:)`, then
     /// start it. On a custom source that takes a new `load()`, since its rebuild keeps the software path.
     @Published public internal(set) var upscalerHoldsSoftwarePath = false
+
+    /// iOS: true while interlaced H.264 alone keeps this session on the software path. A load with a video receiver on
+    /// the AirPlay route (`setAirPlayReceiverShowsVideo(_:)`) gives the picture to the receiver, so a host can offer
+    /// AirPlay for it.
+    @Published public internal(set) var interlaceHoldsSoftwarePath = false
 
     /// What the picture processing (`LoadOptions.videoProcessing`, #957) is doing for the current session.
     /// Published on the first processed frame, not when the load decides the route, and again with
@@ -6947,6 +6956,8 @@ public final class AetherEngine: ObservableObject {
         // the audio server can take seconds to answer (AE#1287).
         #if os(iOS)
         let wirelessAirPlayRoute = await AudioRouteDescription.readOffMain { Self.isWirelessAirPlayRoute() }
+        #elseif os(macOS)
+        let wirelessAirPlayRoute = receiverKeepsTheSoundForTesting
         #else
         let wirelessAirPlayRoute = false
         #endif
@@ -9842,6 +9853,9 @@ public final class AetherEngine: ObservableObject {
     var receiverKeepsTheSoundForTesting = false
     #endif
 
+    /// Receivers that have shown a picture in this process. The next title starts on such a receiver's address.
+    private static var receiversThatShowedAPicture: Set<String> = []
+
     /// AVPlayer says the picture has left the receiver and the receiver still plays the sound.
     private(set) var heldPictureLoss: HeldPictureLoss?
     private var heldPictureLossSettle: Task<Void, Never>?
@@ -9863,7 +9877,7 @@ public final class AetherEngine: ObservableObject {
         #if os(iOS)
         return Self.isWirelessAirPlayRoute()
         #elseif os(macOS)
-        return Self.playerRouteHolds(airPlayActive: airPlayActive,
+        return receiverKeepsTheSoundForTesting || Self.playerRouteHolds(airPlayActive: airPlayActive,
                                      routedPlayer: airPlayRoutedPlayer.map(ObjectIdentifier.init),
                                      hostPlayer: nativeHost.map { ObjectIdentifier($0.avPlayer) })
         #else
@@ -10411,7 +10425,10 @@ public final class AetherEngine: ObservableObject {
         }
         // After a rebuild `active` can stand for the audio route alone, which says nothing about the picture.
         if active {
-            if playerIsExternalNow { forgetPictureLoss() }
+            if playerIsExternalNow {
+                forgetPictureLoss()
+                if let receiver = receiverOnTheRoute { Self.receiversThatShowedAPicture.insert(receiver) }
+            }
         } else if holdsPictureLoss() {
             return
         }
@@ -10523,14 +10540,25 @@ public final class AetherEngine: ObservableObject {
         #endif
     }
 
-    private var receiverKeepsTheSound: Bool {
-        #if os(iOS)
-        return Self.isWirelessAirPlayRoute()
-        #elseif os(macOS)
-        return receiverKeepsTheSoundForTesting
+    private var receiverKeepsTheSound: Bool { receiverOnTheRoute != nil }
+
+    private var receiverOnTheRoute: String? {
+        #if os(macOS)
+        return receiverKeepsTheSoundForTesting ? "receiver" : nil
         #else
-        return false
+        return Self.currentAirPlayReceiverUID()
         #endif
+    }
+
+    /// A new engine knows nothing of the receiver the last title played on, so each title opened its source for this
+    /// device and once more for the receiver. Held like a picture that was away, until the receiver takes this one.
+    private func startOnTheReceiverThatShowedAPicture() {
+        guard !airPlayActive, !Self.receiversThatShowedAPicture.isEmpty,
+              let receiver = receiverOnTheRoute, Self.receiversThatShowedAPicture.contains(receiver) else { return }
+        EngineLog.emit("[AirPlay] the receiver on the route has shown a picture before: starting on its address",
+                       category: .engine)
+        airPlayActive = true
+        heldPictureLoss = .rebuilt
     }
 
     /// AE#1217 device run: the `false` edge of a player that a new load is tearing down reaches the main
@@ -10714,7 +10742,7 @@ public final class AetherEngine: ObservableObject {
     private func settleHeldExternalPlaybackEdgeBeforeFreshLoad(enteredAsRebuild: Bool) {
         guard !enteredAsRebuild else { return }
         forgetPictureLoss()
-        guard externalPlaybackEdgeHeld else { return }
+        guard externalPlaybackEdgeHeld else { return startOnTheReceiverThatShowedAPicture() }
         externalPlaybackEdgeHeld = false
         let route = wirelessAirPlayRouteSettled
         EngineLog.emit("[AirPlay] a new load settles the held edge: "
@@ -11950,6 +11978,7 @@ public final class AetherEngine: ObservableObject {
         softwareDisplaySize = nil
         activeUpscale = nil
         if upscalerHoldsSoftwarePath { upscalerHoldsSoftwarePath = false }
+        if interlaceHoldsSoftwarePath { interlaceHoldsSoftwarePath = false }
         activeVideoProcessing = nil
         decodedVideoFormat = nil
         // #314: same detach on the software path, where the outgoing renderer's decode thread is what

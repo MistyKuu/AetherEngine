@@ -92,6 +92,48 @@ struct AirPlayPictureLossTests {
         #expect(cast.engine.heldPictureLoss == nil)
     }
 
+    @Test("a receiver that has shown a picture gets the next title at once, on a new engine too",
+          .enabled(if: Self.hasNetwork))
+    func nextTitleStartsOnTheReceiver() async throws {
+        let cast = try await Cast()
+        defer { cast.end() }
+        let next = try AetherEngine()
+        defer { next.stop() }
+        next.volume = 0
+        next.receiverKeepsTheSoundForTesting = true
+        var items: [URL] = []
+        let watch = next.$currentAVPlayerItem.compactMap { ($0?.asset as? AVURLAsset)?.url }
+            .removeDuplicates().sink { items.append($0) }
+        defer { watch.cancel() }
+        _ = try await next.load(url: cast.film, options: LoadOptions())
+        next.play()
+        try await waitFor { next.currentTime > 0.5 }
+        #expect(next.airPlayActive)
+        next.playerExternalOverrideForTesting = true
+        next.handleExternalPlaybackChange(active: true)
+        try await Task.sleep(for: .seconds(AetherEngine.pictureLossGraceSeconds + 1))
+        #expect(items.count == 1 && items.first?.host == cast.receiverAddress.host, "\(items)")
+        #expect(next.heldPictureLoss == nil)
+
+        next.playerExternalOverrideForTesting = false
+        next.receiverKeepsTheSoundForTesting = false
+        next.handleExternalPlaybackChange(active: false)
+        try await waitFor { items.last?.host == cast.deviceAddress.host }
+        #expect(!next.airPlayActive)
+    }
+
+    @Test("without a receiver on the route the next title starts on this device", .enabled(if: Self.hasNetwork))
+    func nextTitleWithoutAReceiver() async throws {
+        let cast = try await Cast()
+        defer { cast.end() }
+        let next = try AetherEngine()
+        defer { next.stop() }
+        next.volume = 0
+        _ = try await next.load(url: cast.film, options: LoadOptions())
+        #expect(!next.airPlayActive)
+        try await waitFor { (next.currentAVPlayer?.currentItem?.asset as? AVURLAsset)?.url.host == cast.deviceAddress.host }
+    }
+
     @Test("when the audio route leaves the receiver too, the session goes back to this device", .enabled(if: Self.hasNetwork))
     func reallyOver() async throws {
         let cast = try await Cast()
@@ -104,13 +146,38 @@ struct AirPlayPictureLossTests {
         try await waitFor { cast.itemsSinceCast.last?.host == cast.deviceAddress.host }
     }
 
+    @Test("interlaced H.264 stays on this device, and is routed for a video receiver that is on the route",
+          .enabled(if: Self.hasNetwork))
+    func interlaced() async throws {
+        let bytes = try #require(Data(base64Encoded: Issue232InterlaceProbeTests.interlacedBase64,
+                                      options: .ignoreUnknownCharacters))
+        let film = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        try bytes.write(to: film)
+        defer { try? FileManager.default.removeItem(at: film) }
+        let engine = try AetherEngine()
+        defer { engine.stop() }
+        engine.volume = 0
+        _ = try await engine.load(url: film, options: LoadOptions())
+        #expect(engine.playbackBackend == .software)
+        #expect(engine.interlaceHoldsSoftwarePath)
+
+        engine.receiverKeepsTheSoundForTesting = true
+        _ = try await engine.load(url: film, options: LoadOptions())
+        #expect(engine.playbackBackend == .software, "a speaker: the picture stays here")
+
+        engine.setAirPlayReceiverShowsVideo(true)
+        _ = try await engine.load(url: film, options: LoadOptions())
+        #expect(engine.interlaceRouteReceiverAtLoad == true, "the native route, unless no decoder takes 64x64")
+        #expect(!engine.interlaceHoldsSoftwarePath)
+    }
+
     nonisolated private static let hasNetwork = HLSLocalServer.localActiveIPAddress() != nil
 
     /// A film that a receiver has taken over, with the items the player was handed from then on.
     @MainActor
     private final class Cast {
         let engine: AetherEngine
-        private let film: URL
+        let film: URL
         let deviceAddress: URL
         private(set) var receiverAddress: URL
         private(set) var itemsSinceCast: [URL] = []
