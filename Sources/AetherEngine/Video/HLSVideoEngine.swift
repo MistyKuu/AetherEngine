@@ -1836,9 +1836,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// clock restart to near zero is a seam and not, on its own, a sign of a replayed source.
     let liveSourceAnnouncesDiscontinuities: Bool
 
-    /// What the ingest this session was loaded with could not deliver. A reopen brings a reader of its own.
-    /// Set before `start()`.
-    var liveIngestLosses: LiveIngestLosses?
+    /// The ingest this session was loaded with. A reopen brings a reader of its own. Set before `start()`.
+    weak var liveIngest: LiveIngestSourceInfo?
 
     /// #199: the reader vended by `customSourceReopenFactory` that the CURRENT demuxer reads from.
     /// Guarded by `restartLock`. The original load's reader stays engine-owned (AetherEngine closes it
@@ -4961,7 +4960,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         prod.playedMediaLedger = playedMediaLedger
         prod.jocObjectsProbe = jocObjectsProbe
         prod.sourceAnnouncesDiscontinuities = liveSourceAnnouncesDiscontinuities
-        prod.ingestLosses = (reopenCustomReader as? LiveIngestSourceInfo)?.losses ?? liveIngestLosses
+        prod.liveIngest = (reopenCustomReader as? LiveIngestSourceInfo) ?? liveIngest
         prod.audioLossSpacing = audioLossSpacing
         prod.chosenAudio = chosenAudio
         // A new producer starts on the chosen stream again.
