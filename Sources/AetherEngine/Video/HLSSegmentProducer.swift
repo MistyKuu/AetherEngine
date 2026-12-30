@@ -696,6 +696,18 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var firstSeenAudioSourceDts: Int64 = Int64.min
     /// The keyframes played lately, so a clock restart can be told from a source that repeats itself.
     private var clockRestartCheck = LiveClockRestartCheck()
+    /// When the clock last restarted on the picture, and at which source time.
+    private var clockRestart: (at: TimeInterval, dts: Int64)?
+
+    /// The source plays a file again on the connection it has, picture by picture. A new connection would begin the
+    /// same file once more: nothing is ahead of what comes here. An origin that restarted sends its buffer in one
+    /// piece, and there a new connection leads to live.
+    private func repeatSinceRestartComesLive(dts: Int64) -> Bool {
+        guard let clockRestart else { return false }
+        return LiveReplayPace.isLive(
+            mediaSeconds: Double(SourceTimestampBounds.difference(dts, clockRestart.dts)) * sourceVideoTbSeconds,
+            passedSeconds: ProcessInfo.processInfo.systemUptime - clockRestart.at)
+    }
     /// A source that repeats itself on every connection is played as it comes once reopening has not helped
     /// (`ReplayReopenBudget`). Set by the session before `start()`.
     var playsRepeatedMedia = false
@@ -1919,7 +1931,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
             )
         case .axisReset:
             let raw = newDts % Self.mpegTSWrapTicks
-            if stream == "video" { clockRestartCheck.restartSeen() }
+            if stream == "video" {
+                clockRestartCheck.restartSeen()
+                clockRestart = (ProcessInfo.processInfo.systemUptime, newDts)
+            }
             EngineLog.emit(
                 "[HLSSegmentProducer] live source clock restart on \(stream): srcDts=\(newDts) "
                 + "(wrap-corrected raw=\(raw)) jumpTicks=+\(jumpTicks); the timeline is rebased in place, "
@@ -5613,9 +5628,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         firstSeenVideoSourceDts = packet.pointee.dts
                     }
                     lastVideoSourceDts = packet.pointee.dts
-                    if isLive, let keyframe = keyframePayload(packet) {
+                    keyframeCheck: if isLive, let keyframe = keyframePayload(packet) {
                         // Behind a clock restart: does the source repeat itself?
                         if !playsRepeatedMedia, clockRestartCheck.repeatsPlayedMedia(keyframe: keyframe) {
+                            guard !repeatSinceRestartComesLive(dts: packet.pointee.dts) else {
+                                EngineLog.emit("[HLSSegmentProducer] live source repeats played media at the pace of live "
+                                    + "behind a clock restart: it is played as it comes", category: .session)
+                                playsRepeatedMedia = true
+                                break keyframeCheck
+                            }
                             logAxisReset(stream: "video", newDts: packet.pointee.dts,
                                          firstSeenDts: firstSeenVideoSourceDts)
                             exitReason = .sourceReplay

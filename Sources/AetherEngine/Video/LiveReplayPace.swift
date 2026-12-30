@@ -12,6 +12,12 @@ struct LiveReplayPace {
     /// A repeat that ends this soon is waited for all the same.
     static let shortRestSeconds = 1.0
 
+    /// Whether `mediaSeconds` of a repeat that took `passedSeconds` to come were sent at the pace of live. Too little
+    /// time says nothing, and a buffer sent again in one piece takes next to none.
+    static func isLive(mediaSeconds: Double, passedSeconds: Double) -> Bool {
+        passedSeconds >= windowSeconds && mediaSeconds < passedSeconds * minimumPace
+    }
+
     private var window: (began: TimeInterval, mediaSeconds: Double)?
 
     mutating func reset() { window = nil }
@@ -26,6 +32,6 @@ struct LiveReplayPace {
         let passed = now - window.began
         guard passed >= Self.windowSeconds else { return false }
         self.window = (now, mediaSeconds)
-        return mediaSeconds - window.mediaSeconds < passed * Self.minimumPace && restSeconds > Self.shortRestSeconds
+        return Self.isLive(mediaSeconds: mediaSeconds - window.mediaSeconds, passedSeconds: passed) && restSeconds > Self.shortRestSeconds
     }
 }

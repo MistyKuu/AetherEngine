@@ -28,6 +28,12 @@ struct LiveReplayPaceTests {
         #expect(livesAt(pace: 10) == nil)
     }
 
+    @Test("behind a clock restart, four seconds of a repeat are live from two seconds on, and nothing is under a second",
+          arguments: [(4.0, 4.0, true), (4.0, 2.01, true), (4.0, 2.0, false), (4.0, 0.2, false), (1.0, 1.0, true), (1.0, 0.99, false)])
+    func behindARestart(media: Double, passed: Double, live: Bool) {
+        #expect(LiveReplayPace.isLive(mediaSeconds: media, passedSeconds: passed) == live)
+    }
+
     @Test("a repeat that is over in a second is waited for")
     func shortRest() {
         #expect(livesAt(pace: 1, length: 2) == nil)
