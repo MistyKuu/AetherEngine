@@ -3997,6 +3997,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return liveIngest?.leftMediaOut(after: previous, upTo: newest) ?? false
     }
 
+    /// Sound missing in front of this packet, and the timeline keeps the hole. A bridge plays what it is fed back to
+    /// back: it closed the hole, and all later sound ran ahead of the picture by what was lost, one loss after another.
+    private func keepBridgedHole(jumpTicks: Int64, audio: AudioConfig) {
+        guard isLive, !skipsBridgedOverlap, let bridge = audio.bridge, audio.sourceTimeBase.den > 0 else { return }
+        let missing = Double(SourceTimestampBounds.difference(jumpTicks, max(lastAudioDurationTicks, 0)))
+            * av_q2d(audio.sourceTimeBase)
+        guard missing >= Self.audioHoleThresholdSeconds else { return }
+        bridge.noteTimelineJump(deltaSeconds: missing)
+    }
+
     /// Whether the other stream makes the forward jump of `jumpSeconds` this stream just made
     /// (`LiveShortJumpCheck`). The pump cannot take a rebase back once it has written the packet, so
     /// the answer is read ahead: the packets stay queued and reach the pump in their order.
@@ -5222,6 +5232,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         exitReason = .stopRequested
                         break readLoop
                     }
+                    if !isSeam { keepBridgedHole(jumpTicks: jumpTicks, audio: audio) }
                     if isSeam {
                         if owesStep || abs(jumpTicks) >= thresholdTicks,
                            let wanted = sharedClockAudioShift(
