@@ -8390,6 +8390,7 @@ public final class AetherEngine: ObservableObject {
         recordTransportDuringRebuild(playing: true)
         // AE#1288: the item ended and the next one is still preparing. It starts playing once it is there.
         if noteTransportDuringEndOfItemWait(playing: true) { return }
+        settlePictureLossLater()
         if deferPlayForInterruption() { return }
         if Self.playWaitsForLoad(state: state, loadInFlight: loadInFlight,
                                  sessionPreservingReload: sessionPreservingReloadInFlight) {
@@ -9837,7 +9838,13 @@ public final class AetherEngine: ObservableObject {
     /// Tests stand in for the routed player's flag: a player can only be routed by a picker and a receiver.
     /// Per engine, so a suite holding it does not reroute the engines of suites running beside it.
     var playerExternalOverrideForTesting: Bool?
+    /// Stands in for a receiver that keeps the audio route, which only iOS can read.
+    var receiverKeepsTheSoundForTesting = false
     #endif
+
+    /// AVPlayer says the picture has left the receiver and the receiver still plays the sound.
+    private(set) var heldPictureLoss: HeldPictureLoss?
+    private var heldPictureLossSettle: Task<Void, Never>?
 
     /// True while a wireless AirPlay receiver holds this session's route, read inside the window where a
     /// player flag that drops during an item teardown (#227) must not end AirPlay: the teardown edge and
@@ -10402,6 +10409,12 @@ public final class AetherEngine: ObservableObject {
                            + "holding the edge until the swapped item settles", category: .engine)
             return
         }
+        // After a rebuild `active` can stand for the audio route alone, which says nothing about the picture.
+        if active {
+            if playerIsExternalNow { forgetPictureLoss() }
+        } else if holdsPictureLoss() {
+            return
+        }
         // #315: an already-ready session that only now loses the picture to an external screen gets no further
         // readiness edge, and on the wired path no reload either, so latch here too. No-op once latched.
         if active { latchFirstFrameForExternalPlaybackIfNeeded() }
@@ -10438,6 +10451,86 @@ public final class AetherEngine: ObservableObject {
                        + (loadedOptions.nativeRemoteHLS ? " (remote-HLS bypass on its stand-in origin)" : ""),
                        category: .engine)
         Task { try? await reloadAtCurrentPosition() }
+    }
+
+    /// Another app's sound takes the picture off the receiver for a moment while the receiver keeps the audio route.
+    /// Taken for the end of AirPlay, that rebuilt the session on 127.0.0.1, and once more on the LAN address when the
+    /// picture came back: the film stood for seconds, or stayed on the phone. The session stays where it is instead.
+    /// Whether the edge is answered here.
+    private func holdsPictureLoss() -> Bool {
+        guard airPlayActive, playbackBackend == .native, receiverKeepsTheSound else {
+            forgetPictureLoss()
+            return false
+        }
+        guard heldPictureLoss == nil else { return true }
+        heldPictureLoss = .waiting
+        EngineLog.emit("[AirPlay] external playback false while the receiver keeps the audio route "
+                       + "(interrupted=\(audioInterruptionActive)): the session stays on its address", category: .engine)
+        settlePictureLossLater()
+        return true
+    }
+
+    private func forgetPictureLoss() {
+        heldPictureLossSettle?.cancel()
+        heldPictureLossSettle = nil
+        heldPictureLoss = nil
+    }
+
+    /// Also when an interruption ends, the user plays again or the audio route changes.
+    func settlePictureLossLater() {
+        guard heldPictureLoss != nil else { return }
+        heldPictureLossSettle?.cancel()
+        heldPictureLossSettle = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.pictureLossGraceSeconds))
+            guard let self, !Task.isCancelled else { return }
+            await self.settlePictureLoss()
+        }
+    }
+
+    /// The audio route left the receiver: what was held is the end of AirPlay after all.
+    func pictureLossEndsWithTheRoute() {
+        guard heldPictureLoss != nil, !receiverKeepsTheSound else { return }
+        forgetPictureLoss()
+        EngineLog.emit("[AirPlay] the receiver let the audio route go: the held end of AirPlay stands", category: .engine)
+        handleExternalPlaybackChange(active: playerIsExternalNow)
+    }
+
+    private func settlePictureLoss() async {
+        guard let loss = heldPictureLoss else { return }
+        // iOS does not promise an end for every interruption; a player that runs is not interrupted.
+        let interrupted = audioInterruptionActive && nativeHost?.avPlayer.rate == 0
+        let step = Self.pictureLossStep(
+            loss, external: playerIsExternalNow, receiverKeepsTheSound: receiverKeepsTheSound,
+            interrupted: interrupted, playing: nativeHost?.transportIntentIsPlaying ?? false)
+        switch step {
+        case .wait: return
+        case .comeBack: forgetPictureLoss()
+        case .rebuild:
+            EngineLog.emit("[AirPlay] the picture did not come back to the receiver by itself: "
+                           + "rebuilding the session once on its address", category: .engine)
+            heldPictureLoss = .rebuilt
+            try? await reloadAtCurrentPosition()
+            settlePictureLossLater()
+        case .end: pictureLossEndsWithTheRoute()
+        }
+    }
+
+    private var playerIsExternalNow: Bool {
+        #if os(macOS)
+        return playerExternalOverrideForTesting ?? isExternalPlaybackActiveNow
+        #else
+        return isExternalPlaybackActiveNow
+        #endif
+    }
+
+    private var receiverKeepsTheSound: Bool {
+        #if os(iOS)
+        return Self.isWirelessAirPlayRoute()
+        #elseif os(macOS)
+        return receiverKeepsTheSoundForTesting
+        #else
+        return false
+        #endif
     }
 
     /// AE#1217 device run: the `false` edge of a player that a new load is tearing down reaches the main
@@ -10619,7 +10712,9 @@ public final class AetherEngine: ObservableObject {
     /// `sessionPreservingReloadInFlight`, which is still up while the superseded rebuild unwinds. Once
     /// settled here, the superseded rebuild's reconcile finds no held edge and does nothing.
     private func settleHeldExternalPlaybackEdgeBeforeFreshLoad(enteredAsRebuild: Bool) {
-        guard !enteredAsRebuild, externalPlaybackEdgeHeld else { return }
+        guard !enteredAsRebuild else { return }
+        forgetPictureLoss()
+        guard externalPlaybackEdgeHeld else { return }
         externalPlaybackEdgeHeld = false
         let route = wirelessAirPlayRouteSettled
         EngineLog.emit("[AirPlay] a new load settles the held edge: "

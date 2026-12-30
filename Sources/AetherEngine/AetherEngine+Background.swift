@@ -188,6 +188,7 @@ extension AetherEngine {
             Task { @MainActor in
                 self?.recomputeAirPlayPictureStaysLocal()
                 self?.recheckInterlaceRouteForAirPlayReceiver()
+                self?.pictureLossEndsWithTheRoute()
             }
         }
         retainLifecycleObserver(routeObserver)
@@ -246,6 +247,7 @@ extension AetherEngine {
                     let backgroundSafe = true
                     #endif
                     let deferredPlay = self.noteAudioInterruptionEnded()
+                    self.settlePictureLossLater()
                     // After the resume below, which reactivates the session the rebuild then runs in.
                     defer { self.settleBitstreamRetryAfterInterruption() }
                     let firing = Self.interruptionEndShouldPlay(
