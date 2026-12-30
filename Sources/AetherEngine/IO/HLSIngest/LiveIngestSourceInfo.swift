@@ -13,8 +13,9 @@ struct LiveSubtitleRenditionInfo: Equatable, Sendable {
 
 /// Implemented by live readers to expose upstream cadence and companion audio; the engine uses these to shape the local playlist and side-demuxer.
 protocol LiveIngestSourceInfo: AnyObject, Sendable {
-    /// Media this reader could not deliver, for the producer to tell a lost segment from a clock that jumped.
-    var losses: LiveIngestLosses { get }
+    /// Whether this reader left media out between two packets that start at these bytes, for the producer to tell
+    /// a lost segment from a clock that jumped.
+    func leftMediaOut(after previous: Int64, upTo next: Int64) -> Bool
 
     /// The first segment of the join while it is read as it arrives, for the first playlist to wait for.
     var joinDownload: LiveJoinDownload { get }

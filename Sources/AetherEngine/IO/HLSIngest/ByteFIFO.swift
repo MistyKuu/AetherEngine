@@ -18,6 +18,17 @@ final class ByteFIFO: @unchecked Sendable {
     private var lastReadEndedOnSegment = false
     private var headOffset = 0
     private var pendingCount = 0
+    private var written: Int64 = 0
+    private var segmentsWritten = 0
+    private var segmentsRead = 0
+
+    /// Where the next write lands: bytes since the start, and chunks written and read with `endsSegment`.
+    var place: (byte: Int64, segmentsWritten: Int, segmentsRead: Int) {
+        condition.lock()
+        defer { condition.unlock() }
+        return (written, segmentsWritten, segmentsRead)
+    }
+
     private var finished = false
     private var cancelled = false
     /// Callers parked in `read` or `write`, guarded by the condition above. A reader from another
@@ -73,6 +84,8 @@ final class ByteFIFO: @unchecked Sendable {
         queue.append(data)
         chunkEndsSegment.append(endsSegment)
         pendingCount += data.count
+        written += Int64(data.count)
+        if endsSegment { segmentsWritten += 1 }
         condition.broadcast()
         return true
     }
@@ -108,6 +121,7 @@ final class ByteFIFO: @unchecked Sendable {
                 let endsSegment = chunkEndsSegment.removeFirst()
                 headOffset = 0
                 if endsSegment {
+                    segmentsRead += 1
                     lastReadEndedOnSegment = true
                     break
                 }

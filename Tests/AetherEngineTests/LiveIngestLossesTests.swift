@@ -1,49 +1,58 @@
+import Foundation
 import Testing
 @testable import AetherEngine
 
 @Suite("Live HLS ingest: lost media and a clock that jumped")
 struct LiveIngestLossesTests {
-    private static func losses(_ seconds: Double...) -> LiveIngestLosses {
+    private static func losses(_ places: (byte: Int64, segment: Int)...) -> LiveIngestLosses {
         let losses = LiveIngestLosses()
-        seconds.forEach(losses.note(seconds:))
+        for place in places { losses.note(beforeByte: place.byte, segment: place.segment) }
         return losses
     }
 
-    @Test("nothing lost: no jump is explained")
+    @Test("nothing lost: no packet is behind a loss")
     func nothingLost() {
-        #expect(!Self.losses().explains(jumpSeconds: 3))
+        #expect(!Self.losses().lie(after: -1, upTo: .max))
+        #expect(!Self.losses().lieAt(segmentsRead: 0))
     }
 
-    @Test("a lost segment explains the jump of its length once")
-    func oneSegment() {
-        let losses = Self.losses(4)
-        #expect(losses.explains(jumpSeconds: 4.04))
-        #expect(!losses.explains(jumpSeconds: 4.04))
+    @Test("a loss lies between the last packet in front of it and the first behind it, in every stream")
+    func between() {
+        let losses = Self.losses((1000, 0))
+        #expect(losses.lie(after: 900, upTo: 1000))
+        #expect(losses.lie(after: 700, upTo: 1300))
+        #expect(!losses.lie(after: 1000, upTo: 1300))
+        #expect(!losses.lie(after: 700, upTo: 999))
     }
 
-    @Test("the length may be off by a second and not by more", arguments: [(3.0, true), (5.0, true), (2.9, false), (5.1, false)])
-    func tolerance(jump: Double, explained: Bool) {
-        #expect(Self.losses(4).explains(jumpSeconds: jump) == explained)
+    @Test("a loss beside one jump says nothing about the next one")
+    func besideJump() {
+        let losses = Self.losses((1000, 0))
+        #expect(losses.lie(after: 990, upTo: 1010))
+        #expect(!losses.lie(after: 1990, upTo: 2010))
     }
 
-    @Test("neighbouring losses leave one jump")
-    func neighbours() {
-        #expect(Self.losses(4, 4).explains(jumpSeconds: 8))
-        #expect(Self.losses(2, 2, 2).explains(jumpSeconds: 6))
+    @Test("without places a loss counts in the segment behind it and one more", arguments: [(2, false), (3, true), (4, true), (5, false)])
+    func bySegment(segmentsRead: Int, there: Bool) {
+        #expect(Self.losses((0, 3)).lieAt(segmentsRead: segmentsRead) == there)
     }
 
-    @Test("an older loss does not stand in the way of a newer one, and is spent with it")
-    func olderLoss() {
-        let losses = Self.losses(12, 4)
-        #expect(losses.explains(jumpSeconds: 4))
-        #expect(!losses.explains(jumpSeconds: 12))
+    @Test("old losses make room")
+    func bounded() {
+        let losses = LiveIngestLosses()
+        for index in 0...LiveIngestLosses.kept { losses.note(beforeByte: Int64(index) * 10, segment: index) }
+        #expect(!losses.lie(after: -1, upTo: 9))
+        #expect(losses.lie(after: 1, upTo: 10))
     }
 
-    @Test("a clock that jumps by another length leaves the loss waiting for its own jump")
-    func otherJump() {
-        let losses = Self.losses(6)
-        #expect(!losses.explains(jumpSeconds: 3))
-        #expect(losses.explains(jumpSeconds: 6))
+    @Test("the FIFO says where the next byte lands and how many segments went through")
+    func place() {
+        let fifo = ByteFIFO(capacity: 1024)
+        #expect(fifo.write(Data(count: 10)))
+        #expect(fifo.write(Data(count: 5), endsSegment: true))
+        #expect(fifo.place == (15, 1, 0))
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 64) { _ = fifo.read(into: $0.baseAddress!, maxLength: 64) }
+        #expect(fifo.place == (15, 1, 1))
     }
 
     @Test("behind an HLS ingest a jump from half a second up is asked about", arguments: [(0.49, false), (0.5, true), (1.0, true)])
@@ -65,12 +74,7 @@ struct LiveIngestLossesTests {
         #expect(verdict == (both ? .bothStreams : .oneStream))
     }
 
-    @Test("a length that says nothing is not kept", arguments: [0.0, -4.0, Double.nan, Double.infinity])
-    func noLength(seconds: Double) {
-        #expect(!Self.losses(seconds).explains(jumpSeconds: 2))
-    }
-
-    @Test("the tracker counts what the window dropped before it was handed out")
+    @Test("the tracker says when the window dropped segments in front of a batch")
     func windowSlid() {
         func playlist(from first: Int) -> HLSMediaPlaylist {
             HLSMediaPlaylist(
@@ -80,14 +84,14 @@ struct LiveIngestLossesTests {
         }
         var tracker = HLSPlaylistTracker(edgeOffset: 6)
         _ = tracker.newSegments(in: playlist(from: 0))
-        #expect(tracker.lastBatchSkippedSeconds == 0)
+        #expect(!tracker.lastBatchSkippedSegments)
         _ = tracker.newSegments(in: playlist(from: 1))
-        #expect(tracker.lastBatchSkippedSeconds == 0)
+        #expect(!tracker.lastBatchSkippedSegments)
         let rejoined = tracker.newSegments(in: playlist(from: 9))
         #expect(!rejoined.isEmpty)
-        #expect(tracker.lastBatchSkippedSeconds == Double(tracker.lastBatchFirstSequence! - 7) * 4)
+        #expect(tracker.lastBatchSkippedSegments)
         _ = tracker.newSegments(in: playlist(from: 10))
-        #expect(tracker.lastBatchSkippedSeconds == 0)
+        #expect(!tracker.lastBatchSkippedSegments)
     }
 }
 
@@ -101,8 +105,20 @@ struct LiveLongJumpPairTests {
         #expect(!answer1)
         let answer2 = pair.isOtherSide(seconds: 9.98, isVideo: !videoFirst)
         #expect(answer2)
+        pair.rebased(seconds: 9.98, isVideo: !videoFirst)
         let answer3 = pair.isOtherSide(seconds: 9.98, isVideo: !videoFirst)
         #expect(!answer3)
+    }
+
+    @Test("every jump of a row moves both, whichever stream comes first", arguments: [true, false])
+    func inARow(longFirst: Bool) {
+        var pair = LiveLongJumpPair()
+        for _ in 0..<5 {
+            pair.rebased(seconds: 10.04, isVideo: longFirst)
+            let follows = pair.isOtherSide(seconds: 9.94, isVideo: !longFirst)
+            #expect(follows)
+            pair.rebased(seconds: 9.94, isVideo: !longFirst)
+        }
     }
 
     @Test("a pair that closed over the line, a short jump and a jump back wait for nobody")

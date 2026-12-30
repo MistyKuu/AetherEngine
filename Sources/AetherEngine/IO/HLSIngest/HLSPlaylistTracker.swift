@@ -30,9 +30,8 @@ struct HLSPlaylistTracker {
     /// AE#1090: the last non-empty batch was a rejoin at the live edge after the first join, so a
     /// session that joined behind the edge has lost that position.
     private(set) var lastBatchRejoinedAtEdge = false
-    /// Media the window dropped before it was handed out, in front of the last batch. The dropped segments are
-    /// no longer listed, so it is their number at the mean length of the ones that are.
-    private(set) var lastBatchSkippedSeconds = 0.0
+    /// The window dropped segments before they were handed out, right in front of the last batch.
+    private(set) var lastBatchSkippedSegments = false
     /// #199: consecutive refreshes whose whole window sits BEHIND the cursor (MEDIA-SEQUENCE went
     /// backward: encoder restart, looped test pool). One or two can be a stale CDN edge; at the
     /// threshold the axis is treated as reset and the tracker rejoins at the new edge. Regressions
@@ -236,7 +235,7 @@ struct HLSPlaylistTracker {
             return result
         }
 
-        lastBatchSkippedSeconds = 0
+        lastBatchSkippedSegments = false
         guard let cursor = nextSequence else {
             switch joinPoint {
             case .liveEdge:
@@ -263,10 +262,7 @@ struct HLSPlaylistTracker {
             stallCount = 0
             sequenceRegressionCount = 0
             let rejoined = batch(from: joinStart(), markFirstDiscontinuity: true, edgeRejoin: true)
-            if !rejoined.isEmpty {
-                let meanSeconds = playlist.segments.map(\.duration).reduce(0, +) / Double(playlist.segments.count)
-                lastBatchSkippedSeconds = Double((lastBatchFirstSequence ?? cursor) - cursor) * meanSeconds
-            }
+            lastBatchSkippedSegments = !rejoined.isEmpty
             return rejoined
         }
 

@@ -107,11 +107,11 @@ struct LiveLongJumpPair: Sendable {
     }
 
     /// Whether the short jump of `seconds` is this stream's side of the long one the other stream was rebased
-    /// over. Two short sides are `LiveShortJumpCheck`'s.
-    mutating func isOtherSide(seconds: Double, isVideo: Bool) -> Bool {
+    /// over. Two short sides are `LiveShortJumpCheck`'s. The pair closes with this stream's own rebase
+    /// (`rebased`): closed here, that rebase would open the next one.
+    func isOtherSide(seconds: Double, isVideo: Bool) -> Bool {
         guard let other = crossing, other.isVideo == isVideo, other.seconds >= LiveShortJumpCheck.longestSeconds,
               abs(other.seconds - seconds) < LiveShortJumpCheck.sameJumpTolerance(seconds) else { return false }
-        crossing = nil
         return true
     }
 }
