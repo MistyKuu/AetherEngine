@@ -265,6 +265,33 @@ struct LiveSourceReplayTests {
         #expect(cache.count == beforeThird, "previous DVR media is retained through repeated source loss")
     }
 
+    @Test("bridged sound begins anew with the source that is opened again")
+    func bridgeStartsWithTheNewSource() async throws {
+        let demuxer = Demuxer()
+        try demuxer.open(reader: Reader(try Self.audioVideoFixture()), formatHint: "mpegts", isLive: true)
+        defer { demuxer.close() }
+        let video = try #require(demuxer.stream(at: demuxer.videoStreamIndex))
+        let sound = try #require(demuxer.stream(at: demuxer.audioStreamIndex))
+        let bridge = try AudioBridge(srcCodecpar: sound.pointee.codecpar, srcTimeBase: sound.pointee.time_base, mode: .surroundCompat)
+        defer { bridge.close() }
+        let probe = BridgeClockProbe(bridge, sourceTimeBase: sound.pointee.time_base, sampleRate: 48_000)
+        let cache = SegmentCache(forwardWindow: 32, backwardWindow: 32)
+        defer { cache.close() }
+        func producer() throws -> HLSSegmentProducer {
+            HLSSegmentProducer(
+                demuxer: demuxer, videoStreamIndex: demuxer.videoStreamIndex,
+                video: .init(codecpar: UnsafePointer(video.pointee.codecpar), timeBase: video.pointee.time_base,
+                             codecTagOverride: "avc1"),
+                audio: .init(codecpar: UnsafePointer(try #require(bridge.encoderCodecpar)), timeBase: bridge.encoderTimeBase,
+                             sourceStreamIndex: demuxer.audioStreamIndex, inputTimeBase: bridge.encoderTimeBase,
+                             sourceTimeBase: sound.pointee.time_base, bridge: probe),
+                cache: cache, targetSegmentDurationSeconds: 1, videoFallbackDurationPts: 3_600,
+                desiredFirstVideoTfdtPts: 0, segmentBoundaries: [], isLive: true, bufferAheadSegments: 32)
+        }
+        try producer().continueLive(from: try producer())
+        #expect(probe.starts == 1)
+    }
+
     @Test("exact overlap continues without rebasing the output")
     func exactOverlap() async throws {
         let clip = try fixture()

@@ -21,6 +21,9 @@ final class BridgeClockProbe: AudioTranscodingBridge, @unchecked Sendable {
     }
 
     var fed: [(byte: Int64, played: Double)] { lock.withLock { _fed } }
+    private var _starts = 0
+    /// How often it was told to begin anew.
+    var starts: Int { lock.withLock { _starts } }
 
     func feed(packet: UnsafePointer<AVPacket>) throws -> [UnsafeMutablePointer<AVPacket>] {
         lock.withLock {
@@ -44,7 +47,10 @@ final class BridgeClockProbe: AudioTranscodingBridge, @unchecked Sendable {
     var peakOutputBitRate: Int64 { inner.peakOutputBitRate }
     func settle() -> [UnsafeMutablePointer<AVPacket>] { inner.settle() }
     func flush() -> [UnsafeMutablePointer<AVPacket>] { inner.flush() }
-    func startSegment() { inner.startSegment() }
+    func startSegment() {
+        lock.withLock { _starts += 1 }
+        inner.startSegment()
+    }
     func setFillsSourceGaps(_ on: Bool) { inner.setFillsSourceGaps(on) }
     func takeFilledGaps() -> [AudioBridge.FilledGap] { inner.takeFilledGaps() }
     func close() { inner.close() }
@@ -73,6 +79,11 @@ final class BridgeClockProbe: AudioTranscodingBridge, @unchecked Sendable {
         let late = run.fed.compactMap { fed in run.times[0][fed.byte].map { fed.played - $0 } }
         let first = try #require(late.first)
         return late.map { $0 - first }
+    }
+
+    /// Where in `bytes` the first sound packet begins that the bridge was fed.
+    static func firstSound(in bytes: [UInt8]) async throws -> Int64 {
+        try #require(try await run(over: [bytes]).fed.first).byte
     }
 
     private struct Run {

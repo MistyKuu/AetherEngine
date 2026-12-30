@@ -451,6 +451,17 @@ final class HLSSegmentProducer: @unchecked Sendable {
         audioTargetStepTicks = max(0, -av_rescale_q(jumpTicks, sourceVideoTimeBase, audio.sourceTimeBase))
     }
 
+    /// A connection that joins right in front of a step has its first picture behind it, and sound from before it still to
+    /// come. That sound read as far ahead of the picture as the step was long, and was put there.
+    private func notePregatePicture(dts: Int64) {
+        guard dts != Int64.min else { return }
+        if let before = pregateVideoDts,
+           Double(SourceTimestampBounds.difference(before, dts)) * sourceVideoTbSeconds >= Self.discontinuityBackwardThresholdSeconds {
+            pregateStepTicks = SourceTimestampBounds.difference(before, dts)
+        }
+        pregateVideoDts = dts
+    }
+
     /// Behind a step back the last sound of the old clock reads far ahead of the picture.
     static func isPastStep(audioDts: Int64, target: Int64, stepTicks: Int64) -> Bool {
         stepTicks == 0 || SourceTimestampBounds.difference(audioDts, target) < stepTicks / 2
@@ -696,7 +707,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
         sourceRounds = predecessor.sourceRounds.onNewConnection()
         if reopeningHasNotHelped { sourceRounds.noteOpenedAgain() }
         lastVideoSourceDts = predecessor.lastVideoSourceDts
-        lastAudioSourceDts = predecessor.lastAudioSourceDts
+        // Where the picture had crossed a clock step and the sound had not, the sound's last time is one of the old clock.
+        // Kept, the first half second of the new connection fell on it in one piece, and stayed that late.
+        if !predecessor.audioBoundBehindClockStep { lastAudioSourceDts = predecessor.lastAudioSourceDts }
         EngineLog.emit("[HLSSegmentProducer] live source replay history continued: entries=\(liveReplayGuard.historyEntryCount)",
                        category: .session)
     }
@@ -872,8 +885,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// it reaches known-empty ground instead of re-reading it to the boundary every time.
     private var gateProvenEmptyFromPts: Int64
     private var restartTargetAudioDts: Int64
-    /// How far the clock stepped back between the picture's first packet and the sound's, in the sound's time base.
+    /// How far the clock stepped back just before the picture's first packet, or between it and the sound's, in the
+    /// sound's time base.
     private var audioTargetStepTicks: Int64 = 0
+    /// The last picture read in front of the first one that can be shown, and how far the clock stepped back behind it.
+    private var pregateVideoDts: Int64?
+    private var pregateStepTicks: Int64 = 0
     private var audioWaitForVideo: Bool
     private var firstActualVideoDts: Int64 = Int64.min
     private var firstActualAudioDts: Int64 = Int64.min
@@ -5691,6 +5708,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     if firstSeenVideoSourceDts == Int64.min {
                         firstSeenVideoSourceDts = packet.pointee.dts
                     }
+                    if firstActualVideoDts == Int64.min { notePregatePicture(dts: packet.pointee.dts) }
                     lastVideoSourceDts = packet.pointee.dts
                     if isLive, let replaySample,
                        isStuckInThePast(replaySample, isKeyframe: keyframePayload(packet) != nil) {
@@ -5895,6 +5913,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 audio.sourceTimeBase
                             )
                             audioWaitForVideo = false
+                            if isLive {
+                                audioTargetStepTicks = av_rescale_q(pregateStepTicks, sourceVideoTimeBase, audio.sourceTimeBase)
+                            }
                         }
                         EngineLog.emit(
                             "[HLSSegmentProducer] video gate open: "
