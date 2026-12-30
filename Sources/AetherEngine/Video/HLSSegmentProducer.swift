@@ -1773,12 +1773,32 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Sound missing in front of this packet, and the timeline keeps the hole. A bridge plays what it is fed back to
     /// back: it closed the hole, and all later sound ran ahead of the picture by what was lost, one loss after another.
-    private func keepBridgedHole(jumpTicks: Int64, frameTicks: Int64, audio: AudioConfig) {
+    private func keepBridgedHole(before packet: UnsafeMutablePointer<AVPacket>, audio: AudioConfig) {
         guard isLive, let bridge = audio.bridge, audio.sourceTimeBase.den > 0 else { return }
-        let missing = Double(SourceTimestampBounds.difference(jumpTicks, max(frameTicks, 0)))
-            * av_q2d(audio.sourceTimeBase)
-        guard missing >= Self.audioHoleThresholdSeconds else { return }
+        let tb = av_q2d(audio.sourceTimeBase)
+        guard let missing = bridgedHoles.observe(startSeconds: Double(packet.pointee.dts) * tb,
+                                                 durationSeconds: Double(max(packet.pointee.duration, 0)) * tb) else { return }
         bridge.noteTimelineJump(deltaSeconds: missing)
+    }
+
+    /// The picture jumped ahead and the timeline keeps the hole.
+    private func notePictureHole(jumpTicks: Int64) {
+        guard isLive, let bridge = audioConfig?.bridge, jumpTicks > 0 else { return }
+        let missing = Double(jumpTicks - max(videoFallbackDurationPts, 0)) * sourceVideoTbSeconds
+        guard let sound = bridgedHoles.pictureMisses(seconds: missing, from: Double(lastVideoSourceDts) * sourceVideoTbSeconds) else { return }
+        bridge.noteTimelineJump(deltaSeconds: sound)
+    }
+
+    private var bridgedHoles = BridgedSoundHoles(shortestSeconds: HLSSegmentProducer.audioHoleThresholdSeconds)
+    private var lossPair = LiveLossPair()
+
+    /// Whether this jump of the clock is closed. Beside bridged sound the two streams give one answer.
+    private func closesJump(jumpTicks: Int64, thresholdTicks: Int64, tbSeconds: Double, lastDts: Int64, isVideo: Bool) -> Bool {
+        guard isLive, audioConfig?.bridge != nil, sideAudioDemuxer == nil, jumpTicks > 0, tbSeconds > 0 else {
+            return abs(jumpTicks) >= thresholdTicks
+        }
+        return lossPair.closes(seconds: Double(jumpTicks) * tbSeconds, from: Double(lastDts) * tbSeconds,
+                               isVideo: isVideo, lineSeconds: Double(thresholdTicks) * tbSeconds)
     }
 
     /// The payload of a packet that is a video keyframe, for `LiveClockRestartCheck`.
@@ -4418,7 +4438,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     let thresholdTicks = sourceVideoTbSeconds > 0
                         ? Int64(thresholdSeconds / sourceVideoTbSeconds)
                         : Int64.max
-                    if abs(jumpTicks) >= thresholdTicks {
+                    let closes = closesJump(jumpTicks: jumpTicks, thresholdTicks: thresholdTicks, tbSeconds: sourceVideoTbSeconds,
+                                            lastDts: lastVideoSourceDts, isVideo: true)
+                    if !closes { notePictureHole(jumpTicks: jumpTicks) }
+                    if closes {
                         if isSourceReplay(newDts: packet.pointee.dts,
                                           jumpTicks: jumpTicks,
                                           firstSeenDts: firstSeenVideoSourceDts,
@@ -4506,8 +4529,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     let thresholdTicks = tb.num > 0
                         ? Int64(thresholdSeconds * Double(tb.den) / Double(tb.num))
                         : Int64.max
-                    if abs(jumpTicks) < thresholdTicks { keepBridgedHole(jumpTicks: jumpTicks, frameTicks: packet.pointee.duration, audio: audio) }
-                    if abs(jumpTicks) >= thresholdTicks {
+                    let closes = closesJump(jumpTicks: jumpTicks, thresholdTicks: thresholdTicks, tbSeconds: av_q2d(tb),
+                                            lastDts: lastAudioSourceDts, isVideo: false)
+                    if closes { bridgedHoles.reset() } else { keepBridgedHole(before: packet, audio: audio) }
+                    if closes {
                         if let wanted = sharedClockAudioShift(
                             audioDts: packet.pointee.dts, audio: audio,
                             audioStepSeconds: Double(jumpTicks) * av_q2d(tb)),
