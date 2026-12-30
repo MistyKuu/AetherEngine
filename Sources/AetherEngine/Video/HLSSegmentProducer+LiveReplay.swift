@@ -76,6 +76,19 @@ extension HLSSegmentProducer {
             category: .session)
     }
 
+    /// The first picture of the next program is the last packet held. A damaged picture in front of it leaves the
+    /// player without a picture up to the next keyframe but one.
+    func dropSupersededDamagedBoundary() {
+        for entry in replayPending.dropLast() {
+            var packet: UnsafeMutablePointer<AVPacket>? = entry.packet
+            trackedPacketFree(&packet)
+        }
+        EngineLog.emit("[HLSSegmentProducer] live damaged boundary superseded by the next program: "
+            + "dropping \(replayPending.count - 1) retained outgoing packet(s)", category: .session)
+        replayPending.removeFirst(max(0, replayPending.count - 1))
+        forwardUnverifiedDamagedBoundary()
+    }
+
     func forwardUnverifiedDamagedBoundary() {
         replayReady.append(contentsOf: replayPending)
         replayPending.removeAll(keepingCapacity: true)

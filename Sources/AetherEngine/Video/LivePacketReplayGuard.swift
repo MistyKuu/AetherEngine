@@ -44,6 +44,8 @@ struct LivePacketReplayGuard {
         case quarantined
         case damagedBoundaryHeld
         case damagedBoundaryForwarded
+        /// The clock stepped back behind a damaged end: what was held is the end of the program before.
+        case damagedBoundarySuperseded
         case finished(videoPackets: Int, audioPackets: Int, videoSeconds: Double)
         case mismatch(videoPackets: Int, audioPackets: Int)
         case interrupted(videoPackets: Int, audioPackets: Int)
@@ -233,9 +235,13 @@ struct LivePacketReplayGuard {
                     // A picture far behind it that was never seen before is the next program on a clock that
                     // starts lower. Kept across that, the boundary gave the next overlap an end in the
                     // old program's time, and every packet was held until the clock came by there again.
+                    if signature.stream == .video,
+                       boundary.sourceSeconds - sourceSeconds >= Self.backwardTriggerSeconds {
+                        damagedBoundary = nil
+                        return Decision(drop: false, event: .damagedBoundarySuperseded)
+                    }
                     if (signature.stream == .video
-                        && (sourceSeconds - boundary.sourceSeconds > boundary.maximumSeconds + timeBaseSeconds
-                            || boundary.sourceSeconds - sourceSeconds >= Self.backwardTriggerSeconds))
+                        && sourceSeconds - boundary.sourceSeconds > boundary.maximumSeconds + timeBaseSeconds)
                         || boundary.packets >= Self.maximumUnmatchedPackets {
                         damagedBoundary = nil
                         return Decision(drop: false, event: .damagedBoundaryForwarded)

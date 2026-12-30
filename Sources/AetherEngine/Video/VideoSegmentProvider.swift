@@ -3421,9 +3421,9 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         stateLock.unlock()
     }
 
-    /// AE#446 round 7: seconds of content the window still lists above the consumer's own fetch point.
-    /// The measure the close decision spends: while it is deep, a late source can be waited out; once it
-    /// is shallow, the wait has nothing left to run on. Call under stateLock.
+    /// Set before the producer starts, for a live source that is one stream of bytes.
+    var liveSegmentsMayOpenBetweenKeyframes = false
+
     /// What the consumer can still play: listed and not fetched, and in its own buffer (sampled at 1 Hz).
     var liveConsumerDepthSeconds: Double {
         let buffered = max(0, consumerBufferedSecondsProvider?() ?? 0)
@@ -3431,6 +3431,9 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         return stateLock.withLock { runwayAheadOfConsumerLocked(fetchPoint: fetchPoint) } + buffered
     }
 
+    /// AE#446 round 7: seconds of content the window still lists above the consumer's own fetch point.
+    /// The measure the close decision spends: while it is deep, a late source can be waited out; once it
+    /// is shallow, the wait has nothing left to run on. Call under stateLock.
     private func runwayAheadOfConsumerLocked(fetchPoint: Int) -> Double {
         guard fetchPoint >= 0, fetchPoint + 1 < segments.count else { return 0 }
         var total = 0.0

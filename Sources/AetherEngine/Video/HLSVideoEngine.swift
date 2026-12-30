@@ -5086,6 +5086,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             }
             prod.onLivePictureHole = onLivePictureHole
             prod.consumerDepthSeconds = { [weak prov] in prov?.liveConsumerDepthSeconds ?? 0 }
+            prov.liveSegmentsMayOpenBetweenKeyframes = prod.liveIngest == nil
             prod.onLiveSegmentSound = { [weak prov] index, first, last in
                 prov?.noteLiveSegmentSound(index: index, firstSeconds: first, lastSeconds: last)
             }

@@ -624,8 +624,20 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// file that airs over and over repeats itself exactly too, and with nothing new in between the guard
     /// would hold it back for good. Stream copy keeps looking at all times, as it always has.
     private var checksForReplay: Bool {
-        audioConfig?.bridge == nil || !bridgedReplayNeedsReconnect || programReplay.isSearching || !replayPending.isEmpty
+        guard !repeatsAtLivePace else { return false }
+        return audioConfig?.bridge == nil || !bridgedReplayNeedsReconnect || programReplay.isSearching || !replayPending.isEmpty
             || liveReplayGuard.isAtWork
+    }
+    private var replayPace = LiveReplayPace()
+    /// The source airs the same clip from its beginning on every connection. It is played as it comes.
+    private var repeatsAtLivePace = false
+
+    /// The packet just held is a repeat, and the repeats come at the pace of live.
+    private func replayComesLive(_ sample: LiveReplaySample) -> Bool {
+        guard liveReplayGuard.isDroppingReplay, sample.signature.stream == .video, lastVideoSourceDts != Int64.min else { return false }
+        return replayPace.isLive(mediaSeconds: sample.seconds,
+                                 restSeconds: Double(lastVideoSourceDts) * sourceVideoTbSeconds - sample.seconds,
+                                 now: ProcessInfo.processInfo.systemUptime)
     }
     /// Off in tests that feed a replay without a connection.
     var bridgedReplayNeedsReconnect = true
@@ -2793,6 +2805,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         audioPacketsSinceGenuineDts = 0
         audioFollowCandidate = nil
         skipsBridgedOverlap = audioConfig?.bridge != nil
+        bridgedHoles.reset()
         audioPacketsBesideBound.removeAll()
         audioFollowPacketsSinceBound.removeAll()
         audioOwesClockStep = audioBoundBehindClockStep
@@ -4066,13 +4079,23 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Sound missing in front of this packet, and the timeline keeps the hole. A bridge plays what it is fed back to
     /// back: it closed the hole, and all later sound ran ahead of the picture by what was lost, one loss after another.
-    private func keepBridgedHole(jumpTicks: Int64, audio: AudioConfig) {
+    private func keepBridgedHole(before packet: UnsafeMutablePointer<AVPacket>, audio: AudioConfig) {
         guard isLive, !skipsBridgedOverlap, let bridge = audio.bridge, audio.sourceTimeBase.den > 0 else { return }
-        let missing = Double(SourceTimestampBounds.difference(jumpTicks, max(lastAudioDurationTicks, 0)))
-            * av_q2d(audio.sourceTimeBase)
-        guard missing >= Self.audioHoleThresholdSeconds else { return }
+        let tb = av_q2d(audio.sourceTimeBase)
+        guard let missing = bridgedHoles.observe(startSeconds: Double(packet.pointee.dts) * tb,
+                                                 durationSeconds: Double(max(packet.pointee.duration, 0)) * tb) else { return }
         bridge.noteTimelineJump(deltaSeconds: missing)
     }
+
+    /// The picture jumped ahead and the timeline keeps the hole.
+    private func notePictureHole(jumpTicks: Int64) {
+        guard isLive, let bridge = audioConfig?.bridge, jumpTicks > 0 else { return }
+        let missing = Double(jumpTicks - max(videoFallbackDurationPts, 0)) * sourceVideoTbSeconds
+        guard let sound = bridgedHoles.pictureMisses(seconds: missing, from: Double(lastVideoSourceDts) * sourceVideoTbSeconds) else { return }
+        bridge.noteTimelineJump(deltaSeconds: sound)
+    }
+
+    private var bridgedHoles = BridgedSoundHoles(shortestSeconds: HLSSegmentProducer.audioHoleThresholdSeconds)
 
     /// A jump that is rebased without asking, unless the other stream has kept the hole of the same loss.
     private func isOtherSideOfLoss(jumpSeconds: Double, isVideo: Bool) -> Bool {
@@ -4299,6 +4322,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     continue
                 }
                 if case .some(.began) = decision.event {
+                    replayPace.reset()
                     // A complete overlap continues in place. An interrupted, confirmed prefix
                     // must not be remuxed as new media; ambiguous candidates still lose nothing.
                     noCutWatchdog?.setReplayChecking(true, at: Date())
@@ -4323,6 +4347,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         EngineLog.emit("[HLSSegmentProducer] live damaged boundary held: sourceSeconds=\(String(format: "%.3f", sample.seconds)); waiting for replay evidence before publishing video", category: .session)
                     case .some(.damagedBoundaryForwarded):
                         forwardUnverifiedDamagedBoundary()
+                    case .some(.damagedBoundarySuperseded):
+                        dropSupersededDamagedBoundary()
                     case .some(.quarantined):
                         EngineLog.emit("[HLSSegmentProducer] live overlap quarantined a changed packet; checking the bounded interval before output", category: .session)
                     case .some(.finished(let videoPackets, let audioPackets, let videoSeconds)):
@@ -4338,7 +4364,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         try rollbackReplayCandidate(reason: "track diverged after \(videoPackets) video "
                             + "+ \(audioPackets) audio matches", divergentStream: sample.signature.stream)
                     default:
-                        if replayPendingBytes > Self.maximumReplayPendingBytes
+                        if replayComesLive(sample) {
+                            repeatsAtLivePace = true
+                            playsRepeatedMedia = true
+                            try rollbackReplayCandidate(reason: "the repeat comes at the pace of live")
+                        } else if replayPendingBytes > Self.maximumReplayPendingBytes
                             || replayPending.count > Self.maximumReplayPendingPackets {
                             try rollbackReplayCandidate(reason: "bounded overlap check reached its limit")
                         }
@@ -5213,6 +5243,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         exitReason = .stopRequested
                         break readLoop
                     }
+                    if !isSeam, !skipsBridgedOverlap { notePictureHole(jumpTicks: jumpTicks) }
                     if isLive, let hole = livePictureHoles.observe(
                         Double(packet.pointee.dts) * sourceVideoTbSeconds, rebased: isSeam) {
                         EngineLog.emit("[HLSSegmentProducer] live picture hole of \(String(format: "%.2f", hole))s goes out",
@@ -5339,7 +5370,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         exitReason = .stopRequested
                         break readLoop
                     }
-                    if !isSeam { keepBridgedHole(jumpTicks: jumpTicks, audio: audio) }
+                    if isSeam { bridgedHoles.reset() } else { keepBridgedHole(before: packet, audio: audio) }
                     if isSeam {
                         if owesStep || abs(jumpTicks) >= thresholdTicks,
                            let wanted = sharedClockAudioShift(

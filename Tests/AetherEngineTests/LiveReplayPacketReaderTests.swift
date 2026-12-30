@@ -46,6 +46,51 @@ struct LiveReplayPacketReaderTests {
         #expect(output.map(\.stream) == packets(0..<80).map(\.stream))
     }
 
+    /// Two loops of a clip of 15 s that a server sends from its beginning on every connection, `pace` times as
+    /// fast as live. A time step is 0.1 s.
+    private func secondLoop(pace: Double) throws -> [Sample] {
+        var now = 0.0
+        let input = packets(0..<150) + packets(0..<150)
+        var index = 0
+        let source = LiveReplayPacketReader(videoIndex: 0, audioIndex: 1, videoTimeBase: 0.1, audioTimeBase: 0.1, uptime: { now })
+        var shown: [Sample] = []
+        while let packet = try source.read(from: {
+            guard index < input.count else { return nil }
+            let sample = input[index]; index += 1
+            now += 0.05 / pace
+            let packet = try #require(av_packet_alloc())
+            #expect(av_new_packet(packet, 1) == 0)
+            packet.pointee.stream_index = sample.stream
+            packet.pointee.pts = sample.time; packet.pointee.dts = sample.time
+            packet.pointee.data[0] = sample.byte
+            return packet
+        }) {
+            shown.append(.init(stream: packet.pointee.stream_index, time: packet.pointee.dts))
+            var owned: UnsafeMutablePointer<AVPacket>? = packet
+            av_packet_free(&owned)
+        }
+        return shown
+    }
+
+    @Test("a clip sent anew at the pace of live is played again, with nothing left out")
+    func clipFromItsBeginning() throws {
+        let shown = try secondLoop(pace: 1)
+        #expect(shown.map(\.time) == (packets(0..<150) + packets(0..<150)).map(\.time))
+    }
+
+    @Test("a stretch sent again faster than live is still left out")
+    func replayInOnePiece() throws {
+        #expect(throws: LiveReplayPacketReader.Failure.self) { try secondLoop(pace: 10) }
+    }
+
+    @Test("a damaged end in front of a new programme is left out")
+    func damagedEndOfAProgramme() throws {
+        let input = packets(100..<140) + [Sample(stream: 0, time: 140, byte: 9, corrupt: true)] + packets(0..<50, byte: 2)
+        let output = try read(input, reader: reader())
+        #expect(!output.contains { $0.byte == 9 })
+        #expect(output.count == input.count - 1)
+    }
+
     @Test("a final duplicate PES released after paired verification is still removed")
     func duplicateAtCompletedSeam() throws {
         let input = packets(0..<40) + packets(0..<41)

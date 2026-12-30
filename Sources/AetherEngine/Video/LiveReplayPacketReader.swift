@@ -37,10 +37,16 @@ final class LiveReplayPacketReader: @unchecked Sendable {
     private let reconnectedAt: () -> Date?
     private let context: LiveReplayContext?
     private var seenReconnect: Date?
+    private var replayPace = LiveReplayPace()
+    /// The source airs the same clip from its beginning on every connection. It is played as it comes.
+    private var repeatsAtLivePace = false
+    private let uptime: () -> TimeInterval
 
     /// `reconnectedAt` says when the source's connection was last replaced.
     init(videoIndex: Int32, audioIndex: Int32, videoTimeBase: Double, audioTimeBase: Double,
-         reconnectedAt: @escaping () -> Date? = { nil }, context: LiveReplayContext? = nil) {
+         reconnectedAt: @escaping () -> Date? = { nil }, context: LiveReplayContext? = nil,
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.uptime = uptime
         self.videoIndex = videoIndex
         self.audioIndex = audioIndex
         self.videoTimeBase = videoTimeBase
@@ -71,6 +77,27 @@ final class LiveReplayPacketReader: @unchecked Sendable {
         guardState.reset()
         programReplay.reset()
         videoProgress = VideoPacketProgress()
+        repeatsAtLivePace = false
+    }
+
+    private func playRepeatAsItComes() {
+        EngineLog.emit("[SWHost] the repeat comes at the pace of live: the source is played as it comes", category: .swPlayback)
+        repeatsAtLivePace = true
+        ready.append(contentsOf: pending)
+        pending.removeAll(keepingCapacity: true); pendingBytes = 0
+        guardState.reset()
+    }
+
+    /// The first picture of the next program is the last packet held.
+    private func dropSupersededDamagedBoundary() throws {
+        free(Array(pending.dropLast()))
+        pending.removeFirst(max(0, pending.count - 1))
+        try finish(verified: false, preserveHistory: true)
+    }
+
+    private func comesLive(_ signature: LivePacketReplayGuard.Signature?, seconds: Double) -> Bool {
+        guard guardState.isDroppingReplay, signature?.stream == .video, videoFrontier != Int64.min else { return false }
+        return replayPace.isLive(mediaSeconds: seconds, restSeconds: Double(videoFrontier) * videoTimeBase - seconds, now: uptime())
     }
 
     private func finish(verified: Bool, preserveHistory: Bool = false) throws {
@@ -151,7 +178,7 @@ final class LiveReplayPacketReader: @unchecked Sendable {
                 signature = .init(stream: stream, dts: packet.pointee.dts, pts: packet.pointee.pts,
                     payload: UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
             }
-            let decision = signature.map {
+            let decision = repeatsAtLivePace ? nil : signature.map {
                 guardState.inspect($0, sourceSeconds: seconds, timeBaseSeconds: timeBase,
                     videoFrontier: videoFrontier, audioFrontier: audioFrontier, hasAudio: audioIndex >= 0,
                     isCorrupt: (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0)
@@ -171,6 +198,10 @@ final class LiveReplayPacketReader: @unchecked Sendable {
                 }
                 pending.append(entry); pendingBytes += max(0, Int(packet.pointee.size))
                 switch decision?.event {
+                case .began:
+                    replayPace.reset()
+                case .damagedBoundarySuperseded:
+                    try dropSupersededDamagedBoundary()
                 case .damagedBoundaryHeld:
                     EngineLog.emit("[SWHost] live damaged boundary held: sourceSeconds=\(String(format: "%.3f", seconds)); waiting for replay evidence before publishing video", category: .swPlayback)
                 case .damagedBoundaryForwarded:
@@ -181,7 +212,9 @@ final class LiveReplayPacketReader: @unchecked Sendable {
                 case .mismatch, .interrupted:
                     try finish(verified: false)
                 default:
-                    if pending.count > LivePacketReplayGuard.maximumPendingPackets
+                    if comesLive(signature, seconds: seconds) {
+                        playRepeatAsItComes()
+                    } else if pending.count > LivePacketReplayGuard.maximumPendingPackets
                         || pendingBytes > LivePacketReplayGuard.maximumPendingBytes {
                         try finish(verified: false)
                     }

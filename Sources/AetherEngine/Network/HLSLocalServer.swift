@@ -62,6 +62,11 @@ protocol HLSSegmentProvider: AnyObject {
     /// promises that: a uniform stride (no usable index) opens a segment up to a GOP after its boundary.
     var segmentsStartOnRandomAccess: Bool { get }
 
+    /// A live segment may open between two keyframes, where the source fell silent (`LiveSilenceCut`). The master
+    /// makes no claim then: a receiver that believed it would join on such a segment and show a broken picture up
+    /// to the next keyframe.
+    var liveSegmentsMayOpenBetweenKeyframes: Bool { get }
+
     /// Live cut-target seconds; playlist builder uses it as a TARGETDURATION floor so the first manifest (before seg0) doesn't yield TD=1 and -12888 on high-bitrate sources. Nil for VOD/EVENT.
     var liveTargetSegmentDuration: Double? { get }
 
@@ -212,6 +217,7 @@ protocol HLSSegmentProvider: AnyObject {
 
 extension HLSSegmentProvider {
     var segmentsStartOnRandomAccess: Bool { false }
+    var liveSegmentsMayOpenBetweenKeyframes: Bool { false }
     var livePlaylistGeneration: Int { 0 }
     func livePlaylistEndIndex(generation: Int) -> Int? { nil }
     func liveTargetDurationSeconds(maxSegmentDuration: Double, generation: Int) -> Int {
@@ -2449,7 +2455,7 @@ final class HLSLocalServer: @unchecked Sendable {
         // A REQ- attribute needs version 12: under 7 AVPlayer refuses the master (-12642, measured on
         // macOS 27 and the visionOS 27 simulator). Every other master keeps the version it always had.
         lines.append(provider.masterVideoLayout != nil ? "#EXT-X-VERSION:12" : "#EXT-X-VERSION:7")
-        lines.append("#EXT-X-INDEPENDENT-SEGMENTS")
+        if !provider.liveSegmentsMayOpenBetweenKeyframes { lines.append("#EXT-X-INDEPENDENT-SEGMENTS") }
 
         // EXT-X-STREAM-INF attribute order per Apple's HLS Authoring Spec Appendixes: BANDWIDTH, AVERAGE-BANDWIDTH, CODECS, SUPPLEMENTAL-CODECS, RESOLUTION/FRAME-RATE/VIDEO-RANGE, HDCP-LEVEL/CLOSED-CAPTIONS.
         var streamInfAttrs: [String] = []

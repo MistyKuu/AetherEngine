@@ -15,7 +15,12 @@ private final class StubProvider: HLSSegmentProvider, @unchecked Sendable {
     let outage: Bool
     let keyframeAligned: Bool
 
-    init(type: HLSPlaylistType, outage: Bool = false, keyframeAligned: Bool = true) {
+    let cutsBetweenKeyframes: Bool
+    var masterCodecs: String? { "avc1.640028,mp4a.40.2" }
+    var liveSegmentsMayOpenBetweenKeyframes: Bool { cutsBetweenKeyframes }
+
+    init(type: HLSPlaylistType, outage: Bool = false, keyframeAligned: Bool = true, cutsBetweenKeyframes: Bool = false) {
+        self.cutsBetweenKeyframes = cutsBetweenKeyframes
         self.type = type
         self.outage = outage
         self.keyframeAligned = keyframeAligned
@@ -64,5 +69,15 @@ struct MediaPlaylistIndependentSegmentsTests {
     ])
     func othersStayUnclaimed(type: HLSPlaylistType, outage: Bool) {
         #expect(!lines(StubProvider(type: type, outage: outage)).contains("#EXT-X-INDEPENDENT-SEGMENTS"))
+    }
+
+    /// #7724: a silent source ends the open segment where it is, and the next one opens on whatever comes.
+    @Test("the master claims it, unless a live segment may open between two keyframes")
+    func master() {
+        for (cuts, claims) in [(false, true), (true, false)] {
+            let master = HLSLocalServer.buildMasterPlaylistText(provider: StubProvider(type: .live, cutsBetweenKeyframes: cuts))
+            #expect(master.contains("media.m3u8"))
+            #expect(master.contains("#EXT-X-INDEPENDENT-SEGMENTS") == claims)
+        }
     }
 }
