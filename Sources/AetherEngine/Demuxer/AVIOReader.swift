@@ -1579,6 +1579,10 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
     /// transcode respawn (re-serves from byte 0 on re-GET, invisible at byte level).
     /// Demux-thread-only (AVIO callback executes synchronously inside av_read_frame).
     private(set) var lastUnplannedReconnectAt: Date?
+    /// A live read has waited this many seconds with nothing left to hand out: `LiveSilenceCut.silenceSeconds`,
+    /// and again every `LiveSilenceCut.lookAgainSeconds` while it lasts. Called on the thread that reads, with no
+    /// lock held. Set before that thread starts.
+    var onLiveSilence: ((TimeInterval) -> Void)?
     /// When reading last went over to a new connection of a live source, for whatever reason it was replaced: the
     /// source ended it, it broke, or this reader did. The new one starts where the source likes, often in the
     /// past. The request goes out while bytes of the old connection are still waiting to be read, so this answers
@@ -3137,6 +3141,7 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
         let diagDropsAtStart = staleGenDroppedBytes
         winCond.unlock()
         var enteredForwardWait = false
+        var silentSeconds: TimeInterval = 0
         defer {
             winCond.lock()
             forwardWaitActive = false
@@ -3737,7 +3742,19 @@ final class AVIOReader: AVIOProvider, FragmentedSegmentBoundarySource, @unchecke
                     && (!askedAgainSoon || silenceIsARefusal)
                 let patience = asksAgainSoon
                     ? min(connStallTimeout, Self.firstByteAfterRefusalSeconds) : connStallTimeout
-                let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: patience), readDeadline))
+                let slice = silentSeconds == 0 ? LiveSilenceCut.silenceSeconds : LiveSilenceCut.lookAgainSeconds
+                if isLive, totalRead == 0, let onLiveSilence, silentSeconds + slice < patience {
+                    let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: slice), readDeadline))
+                    winCond.unlock()
+                    diag.recordStallWait(ms: msSince(waitStart), signaled: signaled)
+                    if signaled { silentSeconds = 0 }
+                    if signaled || isReadInterrupted || isPastReadDeadline { continue }
+                    silentSeconds += slice
+                    onLiveSilence(silentSeconds)
+                    continue
+                }
+                let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: patience - silentSeconds), readDeadline))
+                silentSeconds = 0
                 winCond.unlock()
                 diag.recordStallWait(ms: msSince(waitStart), signaled: signaled)
                 if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }

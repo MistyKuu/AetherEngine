@@ -822,6 +822,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var videoSourceByte: Int64 = -1
     private var audioSourceByte: Int64 = -1
     private var longJumpPair = LiveLongJumpPair()
+    private var lossPair = LiveLossPair()
     /// A hole of that many seconds goes out in the picture. Set by the session before `start()`.
     var onLivePictureHole: (@Sendable (Double) -> Void)?
     private var livePictureHoles = LivePictureHoles()
@@ -2157,6 +2158,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                               targetSeconds: targetSegmentDurationSeconds,
                               isKeyframe: isKeyframe,
                               forceCut: pendingForceCutFlag) {
+            if !openedAtSilence, !pendingForceCutFlag { wholeSegmentSeconds = ptsSeconds - liveSegmentStartPtsSeconds }
+            openedAtSilence = false
             liveCurrentSegmentIndex += 1
             liveSegmentStartPtsSeconds = ptsSeconds
             liveSegmentStartByIndex[liveCurrentSegmentIndex] = ptsSeconds
@@ -2166,6 +2169,70 @@ final class HLSSegmentProducer: @unchecked Sendable {
         }
         onLiveReadHead?(ptsSeconds)
         return liveCurrentSegmentIndex
+    }
+
+    /// The pump waits for its next packet and holds nothing half done. Off while it reads ahead of a packet
+    /// it has in hand (`otherStreamMakesShortJump`).
+    private var mayCutAtSilence = false
+    private var silenceCutFailed = false
+    /// What the player can still show without being handed anything.
+    var consumerDepthSeconds: (() -> Double)?
+    private var silentSince: TimeInterval?
+    /// The length of the latest segment that a keyframe opened and the next one closed.
+    private var wholeSegmentSeconds = 0.0
+    private var openedAtSilence = false
+    private var lastSilence: (seconds: TimeInterval, endedAt: TimeInterval)?
+
+    /// Pump thread, when a read has come back.
+    private func endSilence() {
+        guard let began = silentSince else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        silentSince = nil
+        lastSilence = (now - began, now)
+    }
+
+    /// A jump behind a silence the clock went on through, whose hole is kept (`LiveSilenceCut`).
+    private func isBehindSilence(jumpSeconds: Double) -> Bool {
+        guard let lastSilence,
+              ProcessInfo.processInfo.systemUptime - lastSilence.endedAt < LiveSilenceCut.jumpFollowsSeconds else { return false }
+        return LiveSilenceCut.passed(jumpSeconds: jumpSeconds, silentFor: lastSilence.seconds)
+            && LiveSilenceCut.keepsHole(depthSeconds: consumerDepthSeconds?() ?? 0, segmentSeconds: wholeSegmentSeconds)
+    }
+
+    /// Pump thread, from inside a read that waits on a silent live source (`LiveSilenceCut`).
+    private func cutAtSilence(silentFor seconds: TimeInterval) {
+        if silentSince == nil { silentSince = ProcessInfo.processInfo.systemUptime - seconds }
+        guard LiveSilenceCut.isDue(silentFor: seconds, depthSeconds: consumerDepthSeconds?() ?? 0) else { return }
+        guard mayCutAtSilence, !silenceCutFailed, !checkShouldStop(), liveFirstSegmentOpened, currentMuxer != nil,
+              !pendingForceCutFlag, !pendingVideoProgramSwitch, !pendingAudioLayoutReinit else { return }
+        if let picture = pendingVideoPkt {
+            guard let muxer = ensureMuxer(forSegmentIndex: pendingVideoSegIndex) else {
+                silenceCutFailed = true
+                return
+            }
+            pendingVideoPkt = nil
+            finalizeAndWriteVideo(picture, nextDts: nil, muxer: muxer, sourceMetadata: pendingVideoMetadata)
+            bumpPacketsWritten()
+        }
+        guard let muxer = currentMuxer, currentMuxerSegmentIndex == liveCurrentSegmentIndex,
+              muxer.writtenVideoLatestStartPts != Int64.min else { return }
+        if let sound = pendingAudioPkt, let audio = audioConfig {
+            pendingAudioPkt = nil
+            finalizeAndWriteAudio(sound, nextDts: nil, audio: audio, muxer: muxer)
+        }
+        let frame = Double(max(videoFallbackDurationPts, 1)) * sourceVideoTbSeconds
+        let end = Double(muxer.writtenVideoLatestStartPts) * av_q2d(muxer.muxerVideoTimeBase) + frame
+        let held = end - liveSegmentStartPtsSeconds
+        guard LiveSilenceCut.cuts(heldSeconds: held, finalized: currentMuxerSegmentIndex - baseIndex) else { return }
+        EngineLog.emit("[HLSSegmentProducer] the source is silent: \(String(format: "%.2f", held))s of the open "
+                       + "seg-\(currentMuxerSegmentIndex) go out without waiting for a keyframe", category: .session)
+        openedAtSilence = true
+        liveCurrentSegmentIndex += 1
+        liveSegmentStartPtsSeconds = end
+        liveSegmentStartByIndex[liveCurrentSegmentIndex] = end
+        liveSegmentDiscontinuousByIndex[liveCurrentSegmentIndex] = pendingDiscontinuityFlag
+        pendingDiscontinuityFlag = false
+        silenceCutFailed = advanceMuxer(to: liveCurrentSegmentIndex) == nil
     }
 
     /// One stamp for both readers of "a live segment was finalized just now": the field the pump
@@ -4007,6 +4074,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
         bridge.noteTimelineJump(deltaSeconds: missing)
     }
 
+    /// A jump that is rebased without asking, unless the other stream has kept the hole of the same loss.
+    private func isOtherSideOfLoss(jumpSeconds: Double, isVideo: Bool) -> Bool {
+        guard isLive, sideAudioDemuxer == nil, jumpSeconds >= LiveShortJumpCheck.longestSeconds else { return false }
+        let from = isVideo ? Double(lastVideoSourceDts) * sourceVideoTbSeconds
+            : Double(lastAudioSourceDts) * audioSourceTbSeconds
+        guard lossPair.isOtherSide(seconds: jumpSeconds, from: from, isVideo: isVideo) else { return false }
+        lossPair.kept(seconds: jumpSeconds, from: from, isVideo: isVideo)
+        return true
+    }
+
     /// Whether the other stream makes the forward jump of `jumpSeconds` this stream just made
     /// (`LiveShortJumpCheck`). The pump cannot take a rebase back once it has written the packet, so
     /// the answer is read ahead: the packets stay queued and reach the pump in their order.
@@ -4024,7 +4101,21 @@ final class HLSSegmentProducer: @unchecked Sendable {
             shortJumpAwaitedSeconds = nil
             if abs(awaited - jumpSeconds) < LiveShortJumpCheck.sameJumpTolerance(jumpSeconds) { return true }
         }
+        let from = isVideo ? Double(lastVideoSourceDts) * sourceVideoTbSeconds
+            : Double(lastAudioSourceDts) * audioSourceTbSeconds
+        if lossPair.isOtherSide(seconds: jumpSeconds, from: from, isVideo: isVideo) {
+            lossPair.kept(seconds: jumpSeconds, from: from, isVideo: isVideo)
+            return false
+        }
+        if liveIngest == nil, isBehindSilence(jumpSeconds: jumpSeconds) {
+            lossPair.kept(seconds: jumpSeconds, from: from, isVideo: isVideo)
+            EngineLog.emit(
+                "[HLSSegmentProducer] forward jump of \(String(format: "%.2f", jumpSeconds))s in the "
+                + "\(isVideo ? "video" : "audio"): the source was silent for that long, the hole stays", category: .session)
+            return false
+        }
         if isBehindLoss {
+            lossPair.kept(seconds: jumpSeconds, from: from, isVideo: isVideo)
             EngineLog.emit(
                 "[HLSSegmentProducer] forward jump of \(String(format: "%.2f", jumpSeconds))s in the "
                 + "\(isVideo ? "video" : "audio"): the ingest left media out there, the hole stays", category: .session)
@@ -4752,6 +4843,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
         var vodLedgerLastRoutedSeg = Int.min  // #65 ledger: last VOD segment index logged at the routing site
 
         do {
+            if isLive, liveIngest == nil, sideAudioDemuxer == nil {
+                demuxer.setLiveSilenceHandler { [weak self] seconds in self?.cutAtSilence(silentFor: seconds) }
+            }
+            defer { demuxer.setLiveSilenceHandler(nil) }
             readLoop: while true {
                 stateLock.lock()
                 let stopRequested = shouldStop
@@ -4788,7 +4883,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     replaySample = nil
                     pregateAudioBufferBytes -= Int(packet.pointee.size)
                 } else {
+                    mayCutAtSilence = true
+                    defer { mayCutAtSilence = false }
                     guard let read = try readNextSourcePacket() else {
+                        break readLoop
+                    }
+                    endSilence()
+                    if silenceCutFailed {
+                        var unread: UnsafeMutablePointer<AVPacket>? = read.packet
+                        trackedPacketFree(&unread)
+                        exitReason = .muxerFailed
                         break readLoop
                     }
                     // Audit SEG-104: a stop that landed while this read was parked means the session
@@ -5101,7 +5205,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     let thresholdTicks = sourceVideoTbSeconds > 0
                         ? Int64(thresholdSeconds / sourceVideoTbSeconds)
                         : Int64.max
-                    let isSeam = abs(jumpTicks) >= thresholdTicks
+                    let staysHole = isOtherSideOfLoss(jumpSeconds: Double(jumpTicks) * sourceVideoTbSeconds, isVideo: true)
+                    let isSeam = !staysHole && abs(jumpTicks) >= thresholdTicks
                         || (jumpTicks > 0 && otherStreamMakesShortJump(Double(jumpTicks) * sourceVideoTbSeconds,
                                                                        isVideo: true, isBehindLoss: isBehindLoss))
                     if stoppedDuringReadAhead(jumpSeconds: Double(jumpTicks) * sourceVideoTbSeconds) {
@@ -5224,7 +5329,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     let owesStep = audioOwesClockStep && abs(jumpTicks) < thresholdTicks
                         && sharedClockAudioShift(audioDts: packet.pointee.dts, audio: audio) != nil
                     audioOwesClockStep = false
-                    let isSeam = owesStep || abs(jumpTicks) >= thresholdTicks
+                    let staysHole = tb.den > 0
+                        && isOtherSideOfLoss(jumpSeconds: Double(jumpTicks) * Double(tb.num) / Double(tb.den), isVideo: false)
+                    let isSeam = owesStep || !staysHole && abs(jumpTicks) >= thresholdTicks
                         || (jumpTicks > 0 && tb.den > 0
                             && otherStreamMakesShortJump(Double(jumpTicks) * Double(tb.num) / Double(tb.den),
                                                          isVideo: false, isBehindLoss: isBehindLoss))
