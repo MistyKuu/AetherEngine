@@ -4409,8 +4409,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     trackedPacketFree(&duplicate)
                     continue
                 }
+                // A damaged first picture opens the check too, and says so in another event.
+                if !wasCheckingReplay, liveReplayGuard.isDroppingReplay { replayPace.reset() }
                 if case .some(.began) = decision.event {
-                    replayPace.reset()
                     // A complete overlap continues in place. An interrupted, confirmed prefix
                     // must not be remuxed as new media; ambiguous candidates still lose nothing.
                     noCutWatchdog?.setReplayChecking(true, at: Date())

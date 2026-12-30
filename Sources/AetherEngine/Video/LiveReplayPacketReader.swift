@@ -181,11 +181,14 @@ final class LiveReplayPacketReader: @unchecked Sendable {
                 signature = .init(stream: stream, dts: packet.pointee.dts, pts: packet.pointee.pts,
                     payload: UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
             }
+            let wasDroppingReplay = guardState.isDroppingReplay
             let decision = repeatsAtLivePace ? nil : signature.map {
                 guardState.inspect($0, sourceSeconds: seconds, timeBaseSeconds: timeBase,
                     videoFrontier: videoFrontier, audioFrontier: audioFrontier, hasAudio: audioIndex >= 0,
                     isCorrupt: (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0)
             }
+            // A damaged first picture opens the check too, and says so in another event.
+            if !wasDroppingReplay, guardState.isDroppingReplay { replayPace.reset() }
             if decision?.drop == true, !guardState.isDroppingReplay, decision?.event == nil {
                 var duplicate: UnsafeMutablePointer<AVPacket>? = packet
                 trackedPacketFree(&duplicate)
@@ -202,7 +205,7 @@ final class LiveReplayPacketReader: @unchecked Sendable {
                 pending.append(entry); pendingBytes += max(0, Int(packet.pointee.size))
                 switch decision?.event {
                 case .began:
-                    replayPace.reset()
+                    break
                 case .damagedBoundarySuperseded:
                     try dropSupersededDamagedBoundary()
                 case .damagedBoundaryHeld:

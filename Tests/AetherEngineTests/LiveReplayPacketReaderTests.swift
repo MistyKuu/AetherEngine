@@ -85,13 +85,16 @@ struct LiveReplayPacketReaderTests {
 
     /// What is shown of stretches of a source with a time step of 0.1 s, each sent `pace` times as fast as live. Every
     /// picture differs, and one in five is a keyframe.
-    private func shown(_ stretches: [(range: Range<Int64>, pace: Double)]) throws -> [Int64] {
+    /// A stretch that begins at one of `cut` begins with a damaged picture.
+    private func shown(_ stretches: [(range: Range<Int64>, pace: Double)], cut: Set<Int64> = []) throws -> [Int64] {
         var now = 0.0
-        var input = stretches.flatMap { stretch in packets(stretch.range).map { ($0, stretch.pace) } }[...]
+        var input: ArraySlice<(Sample, Double, Bool)> = stretches.flatMap { stretch -> [(Sample, Double, Bool)] in
+            packets(stretch.range).map { ($0, stretch.pace, cut.contains($0.time) && $0.time == stretch.range.lowerBound) }
+        }[...]
         let source = LiveReplayPacketReader(videoIndex: 0, audioIndex: 1, videoTimeBase: 0.1, audioTimeBase: 0.1, uptime: { now })
         var pictures: [Int64] = []
         while let packet = try source.read(from: {
-            guard let (sample, pace) = input.popFirst() else { return nil }
+            guard let (sample, pace, isCut) = input.popFirst() else { return nil }
             now += 0.05 / pace
             let packet = try #require(av_packet_alloc())
             #expect(av_new_packet(packet, 2) == 0)
@@ -99,6 +102,7 @@ struct LiveReplayPacketReaderTests {
             packet.pointee.pts = sample.time; packet.pointee.dts = sample.time
             packet.pointee.data[0] = UInt8(sample.time % 256); packet.pointee.data[1] = UInt8(sample.time / 256)
             if sample.stream == 0, sample.time % 5 == 0 { packet.pointee.flags |= AV_PKT_FLAG_KEY }
+            if isCut { packet.pointee.data[0] ^= 0xFF }
             return packet
         }) {
             if packet.pointee.stream_index == 0 { pictures.append(packet.pointee.dts) }
@@ -113,6 +117,13 @@ struct LiveReplayPacketReaderTests {
         let slow = try shown([(0..<150, 1), (100..<300, 1), (240..<400, 10)])
         #expect(slow == Array(0..<150) + Array(100..<400))
         #expect(try shown([(0..<150, 1), (100..<300, 10), (240..<400, 10)]) == Array(0..<400))
+    }
+
+    @Test("every repeat is timed from its own beginning, also when the connection cut its first picture")
+    func paceBeginsWithTheRepeat() throws {
+        // The line is slow in the first second of the first repeat, which says nothing about the next one.
+        let shown = try shown([(0..<150, 1), (100..<112, 1), (112..<150, 10), (150..<300, 1), (240..<500, 10)], cut: [240])
+        #expect(shown == Array(0..<500))
     }
 
     @Test("a damaged end in front of a new programme is left out")
