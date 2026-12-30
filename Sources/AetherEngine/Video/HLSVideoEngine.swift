@@ -1841,6 +1841,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     var liveIngestLosses: LiveIngestLosses?
     /// Set before `start()`.
     var liveJoinDownload: LiveJoinDownload?
+    /// Set before `start()`.
+    var onLivePictureHole: (@Sendable (Double) -> Void)?
 
     /// #199: the reader vended by `customSourceReopenFactory` that the CURRENT demuxer reads from.
     /// Guarded by `restartLock`. The original load's reader stays engine-owned (AetherEngine closes it
@@ -5083,6 +5085,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
                                         durationSeconds: durationSeconds,
                                         discontinuous: discontinuous)
             }
+            prod.onLivePictureHole = onLivePictureHole
             prod.onLiveSegmentSound = { [weak prov] index, first, last in
                 prov?.noteLiveSegmentSound(index: index, firstSeconds: first, lastSeconds: last)
             }

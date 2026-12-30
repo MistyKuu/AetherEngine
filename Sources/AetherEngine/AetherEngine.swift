@@ -2370,6 +2370,10 @@ public final class AetherEngine: ObservableObject {
     /// history. When fresh negotiation is needed, production is parked and the host must call
     /// `load` with a fresh source under its bounded retune policy. One subscription per engine, no replay.
     public let liveSourceReset = PassthroughSubject<Void, Never>()
+    /// Seconds a live source leaves out of the picture on the native path. The picture stands that long while
+    /// the clock and the phase go on. Sent when the hole is read, ahead of the playhead; a hole the engine closes
+    /// is not sent. For measuring, no answer is expected.
+    public let livePictureHole = PassthroughSubject<Double, Never>()
     /// When a session last asked for a fresh one over lost sound (`LiveAudioLossSpacing`).
     let liveAudioLossSpacing = LiveAudioLossSpacing()
     /// The track the viewer or the host chose, while another one stands in for it because the live source left it

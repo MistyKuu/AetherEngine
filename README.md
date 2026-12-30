@@ -12,6 +12,7 @@
 > - a live recording keeps one timeline across clock steps (`RecordingTimeline.swift`);
 > - a live HLS source whose clock jumps 0.5 to 10 s ahead leaves no hole, announced or not, as upstream already does for MPEG-TS from 2 s; a segment the ingest could not fetch still does (`LiveIngestLosses.swift`, `LiveShortJumpCheck.swift`, `HLSSegmentProducer.swift`);
 > - while the first segment of a live HLS join is still arriving, the first playlist waits until it lasts past AVPlayer's second reading of it, and on a slow line until the segment is whole (`LiveJoinDownload.swift`, `VideoSegmentProvider.swift`, `HLSLiveIngestReader.swift`);
+> - `livePictureHole` tells the host how long a live source leaves out of the picture (`LivePictureHoles.swift`, `AetherEngine.swift`);
 > - a clock that jumps about 10 s, more in one stream and less in the other, moves both (`LiveShortJumpCheck.swift`);
 > - a source that repeats itself is opened again at most three times in five minutes (`ReplayReopenBudget.swift`).
 >

@@ -822,6 +822,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// The jump one stream made over lost media: the other stream's jump of that length is the same hole.
     private var lostMediaJumpSeconds: Double?
     private var longJumpPair = LiveLongJumpPair()
+    /// A hole of that many seconds goes out in the picture. Set by the session before `start()`.
+    var onLivePictureHole: (@Sendable (Double) -> Void)?
+    private var livePictureHoles = LivePictureHoles()
     /// When this session may give itself back over lost sound. Set by the engine before the start.
     var audioLossSpacing = LiveAudioLossSpacing()
 
@@ -5093,6 +5096,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     if stoppedDuringReadAhead(jumpSeconds: Double(jumpTicks) * sourceVideoTbSeconds) {
                         exitReason = .stopRequested
                         break readLoop
+                    }
+                    if isLive, let hole = livePictureHoles.observe(
+                        Double(packet.pointee.dts) * sourceVideoTbSeconds, rebased: isSeam) {
+                        EngineLog.emit("[HLSSegmentProducer] live picture hole of \(String(format: "%.2f", hole))s goes out",
+                                       category: .session)
+                        onLivePictureHole?(hole)
                     }
                     if isSeam {
                         if isSourceReplay(newDts: packet.pointee.dts,

@@ -1270,6 +1270,12 @@ extension AetherEngine {
                 self?.acceptSessionCacheStatus(status, token: cacheStatusToken)
             }
         }
+        session.onLivePictureHole = { [weak self] seconds in
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionCacheStatusToken == cacheStatusToken else { return }
+                self.livePictureHole.send(seconds)
+            }
+        }
 
         // AE#792: the session's live header store, shared with the playback demuxer it was handed, so
         // `updateRequestHeaders(_:)` reaches that reader and every reopen the producer makes. Set before start().
