@@ -1771,6 +1771,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
         )
     }
 
+    /// Sound missing in front of this packet, and the timeline keeps the hole. A bridge plays what it is fed back to
+    /// back: it closed the hole, and all later sound ran ahead of the picture by what was lost, one loss after another.
+    private func keepBridgedHole(jumpTicks: Int64, frameTicks: Int64, audio: AudioConfig) {
+        guard isLive, let bridge = audio.bridge, audio.sourceTimeBase.den > 0 else { return }
+        let missing = Double(SourceTimestampBounds.difference(jumpTicks, max(frameTicks, 0)))
+            * av_q2d(audio.sourceTimeBase)
+        guard missing >= Self.audioHoleThresholdSeconds else { return }
+        bridge.noteTimelineJump(deltaSeconds: missing)
+    }
+
     /// The payload of a packet that is a video keyframe, for `LiveClockRestartCheck`.
     private func keyframePayload(_ packet: UnsafeMutablePointer<AVPacket>) -> UnsafeRawBufferPointer? {
         guard (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0, packet.pointee.size > 0,
@@ -4496,6 +4506,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     let thresholdTicks = tb.num > 0
                         ? Int64(thresholdSeconds * Double(tb.den) / Double(tb.num))
                         : Int64.max
+                    if abs(jumpTicks) < thresholdTicks { keepBridgedHole(jumpTicks: jumpTicks, frameTicks: packet.pointee.duration, audio: audio) }
                     if abs(jumpTicks) >= thresholdTicks {
                         if let wanted = sharedClockAudioShift(
                             audioDts: packet.pointee.dts, audio: audio,
