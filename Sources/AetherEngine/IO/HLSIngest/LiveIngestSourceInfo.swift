@@ -16,6 +16,9 @@ protocol LiveIngestSourceInfo: AnyObject, Sendable {
     /// Media this reader could not deliver, for the producer to tell a lost segment from a clock that jumped.
     var losses: LiveIngestLosses { get }
 
+    /// The first segment of the join while it is read as it arrives, for the first playlist to wait for.
+    var joinDownload: LiveJoinDownload { get }
+
     /// EXT-X-TARGETDURATION in seconds, nil until the resolver has fetched the first media playlist. This
     /// is the upstream's *self-declared* value: a valid lower bound on segment duration, but NOT evidence
     /// of real delivery cadence. Use `observedLiveCadenceSeconds` for blocking-reload / TARGETDURATION

@@ -290,6 +290,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     /// AE#1221: leading segments a companion stepped over because their PMT names no audio. Touched
     /// only from the ingest task's ordered commit path.
     let losses = LiveIngestLosses()
+    let joinDownload = LiveJoinDownload()
     private var skippedSilentLeadingSegments = 0
 
     /// AE#1221: at most this many leading segments without audio are stepped over. A bumper is a few
@@ -1356,6 +1357,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         item: (segment: HLSMediaSegment, url: URL, keyURL: URL?)
     ) {
         group.addTask {
+            self.joinDownload.began(segmentSeconds: item.segment.duration)
+            defer { self.joinDownload.ended() }
             let result = try await self.streamFirstMainVideoSegment(item.url, duration: item.segment.duration)
             return BatchFetchItem(
                 index: index,

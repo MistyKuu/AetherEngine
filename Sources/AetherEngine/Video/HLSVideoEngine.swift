@@ -1839,6 +1839,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// What the ingest this session was loaded with could not deliver. A reopen brings a reader of its own.
     /// Set before `start()`.
     var liveIngestLosses: LiveIngestLosses?
+    /// Set before `start()`.
+    var liveJoinDownload: LiveJoinDownload?
 
     /// #199: the reader vended by `customSourceReopenFactory` that the CURRENT demuxer reads from.
     /// Guarded by `restartLock`. The original load's reader stays engine-owned (AetherEngine closes it
@@ -3364,6 +3366,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             outageCloseSuppressed: liveStallClocksLifted
         )
         self.provider = prov
+        prov.joinDownload = liveJoinDownload
         // AE#520 round 2: the close reads it on the playlist-build thread, so it is a closure over a
         // mirror rather than a read of the item.
         prov.consumerBufferedSecondsProvider = consumerBufferedSecondsProvider

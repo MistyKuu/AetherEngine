@@ -900,6 +900,8 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     }
     /// Only `.fastZap` sessions may serve a shallow first window after a bounded grace.
     private let allowsBoundedDegradedStart: Bool
+    /// Set before the first request, nil for every source but an HLS ingest.
+    var joinDownload: LiveJoinDownload?
     /// 0 unless the host asked for a grace. The automatic one-segment grace this replaced cost every
     /// raw TS start 1 to 2 s and bought only the absence of one harmless -16832 warning (measured on
     /// 0.5, 1 and 2 s GOPs, strict-realtime and bursting origins alike, no rebuffer in either arm).
@@ -3772,7 +3774,11 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// join lands at the head of that window, which is then at least the cushion behind the edge. A
     /// cushion used to bar the bounded start outright, and a 2.5 s one on a 10 s GOP (holdback 30 s)
     /// held every join for a third segment it did not need.
-    private func hasBoundedStartupMedia(_ snapshot: (count: Int, summed: Double, maxDuration: Double)) -> Bool {
+    private func hasBoundedStartupMedia(_ snapshot: (count: Int, summed: Double, maxDuration: Double),
+                                        targetDuration: Int) -> Bool {
+        if let progress = joinDownload?.progress,
+           LiveJoinDownload.holdsFirstList(listedSeconds: snapshot.summed, targetDuration: targetDuration,
+                                           progress: progress) { return false }
         if let cushion = liveEdgeCushionSeconds,
            !(LiveEdgePolicy.servedSeconds(snapshot.summed) >= cushion) { return false }
         if snapshot.count >= LiveEdgePolicy.minStartupSegments { return true }
@@ -3856,7 +3862,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             }
             if allowsBoundedDegradedStart,
                !boundedStartFloorsAtHoldback,
-               hasBoundedStartupMedia(snap),
+               hasBoundedStartupMedia(snap, targetDuration: target.value),
                degradedDeadline == nil {
                 degradedGrace = startupGraceSeconds
                 degradedDeadline = Date().addingTimeInterval(startupGraceSeconds)
@@ -3864,7 +3870,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             // AE#936: after a burst on a long GOP the next keyframe is further off than the grace, so
             // waiting it out serves the same window later.
             if let degradedDeadline, let degradedGrace,
-               hasBoundedStartupMedia(snap),
+               hasBoundedStartupMedia(snap, targetDuration: target.value),
                fastZapGraceIsFutile(remainingSeconds: degradedDeadline.timeIntervalSinceNow) {
                 let spentGrace = degradedGrace - max(0, degradedDeadline.timeIntervalSinceNow)
                 let note = "fastZap bounded start, \(LiveEdgePolicy.seconds(degradedGrace))s grace ended after "
@@ -3907,7 +3913,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                 }
                 if let degradedDeadline,
                    Date() >= degradedDeadline,
-                   hasBoundedStartupMedia(after) {
+                   hasBoundedStartupMedia(after, targetDuration: afterTarget.value) {
                     let note = "fastZap bounded start after \(LiveEdgePolicy.seconds(degradedGrace ?? 0))s grace"
                     if Date() < deadline, connectBacklogHoldsServe(targetDuration: afterTarget.value, admitting: note) {
                         continue
