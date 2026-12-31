@@ -530,6 +530,30 @@ extension HLSVideoEngine {
         }
     }
 
+    enum ReadErrorCause: Equatable {
+        case fabricatedRanges
+        case refusedCredential(RequestHeaderStore.CredentialRefusal)
+        case source
+    }
+
+    /// What a VOD read error means when the reader left more than one trace. An origin with one line
+    /// answers 403 to a second connection and serves the next request, so a refusal can be older news
+    /// than the bytes that proved the origin fabricates ranges. The bytes win: waiting for new request
+    /// headers cannot heal them. A source read in order asks for no range, so there only the refusal counts.
+    static func readErrorCause(fabricated: Bool, readsInOrder: Bool,
+                               refusal: RequestHeaderStore.CredentialRefusal?) -> ReadErrorCause {
+        if fabricated, !readsInOrder { return .fabricatedRanges }
+        if let refusal { return .refusedCredential(refusal) }
+        return fabricated ? .fabricatedRanges : .source
+    }
+
+    private func readErrorCause() -> ReadErrorCause {
+        Self.readErrorCause(
+            fabricated: FabricatedRangeOrigins.caughtRecently(sourceURL, within: Self.rateLimitVerdictWindowSeconds),
+            readsInOrder: sequentialOriginPinsProducerToZero,
+            refusal: requestHeaders.recentCredentialRefusal(within: Self.rateLimitVerdictWindowSeconds))
+    }
+
     /// AE#169 round 2: revive a VOD session whose pump died on a mid-session read error. Mirrors
     /// the #99 muxerFailed arm: bounded by its own gate, aimed at the pending seek target or
     /// AVPlayer's real position, authoritative so it wins the coalescer's pending slot. The
@@ -548,13 +572,14 @@ extension HLSVideoEngine {
         // if the user backs out and presses play. That verdict is not just unhelpful, it is false.
         // AE#792 part 2: a refused credential is neither metering nor a lost source. Reviving with the
         // header that was just refused cannot succeed; reviving after the host renewed it is the heal.
-        if let refusal = requestHeaders.recentCredentialRefusal(within: Self.rateLimitVerdictWindowSeconds) {
+        let cause = readErrorCause()
+        if case .refusedCredential(let refusal) = cause {
             handleCredentialRefusedReadError(code, refusal: refusal, deadProducer: deadProducer)
             return
         }
         // AE#958: a revive reopens and re-seeks by byte offset, which is exactly what this origin
         // answers with other bytes. Nothing to retry.
-        if FabricatedRangeOrigins.caughtRecently(sourceURL, within: Self.rateLimitVerdictWindowSeconds) {
+        if case .fabricatedRanges = cause {
             EngineLog.emit(
                 "[HLSVideoEngine] AE#958 VOD read failed on an origin caught fabricating a range; "
                 + "no revive, the session needs a sequential-origin load",
@@ -830,7 +855,7 @@ extension HLSVideoEngine {
     /// The read-error surfaces that have no revive left: typed as a refusal when the reader's last
     /// answer was one, the generic source failure otherwise.
     func surfaceReadFailure(_ code: Int32) {
-        if let refusal = requestHeaders.recentCredentialRefusal(within: Self.rateLimitVerdictWindowSeconds) {
+        if case .refusedCredential(let refusal) = readErrorCause() {
             surfaceCredentialRefusal(refusal)
             return
         }

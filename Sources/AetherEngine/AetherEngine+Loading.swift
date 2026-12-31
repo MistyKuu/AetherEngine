@@ -466,9 +466,14 @@ extension AetherEngine {
             .compactMap { $0 }
             .sink { [weak self] info in
                 guard let self else { return }
+                let window = HLSVideoEngine.rateLimitVerdictWindowSeconds
+                // Same order as `HLSVideoEngine.readErrorCause`: bytes that prove the origin fabricates
+                // ranges outrank a refusal the origin has served requests after.
+                let fabricated = !self.loadedOptions.sequentialOrigin && self.loadedURL.map {
+                    FabricatedRangeOrigins.caughtRecently($0, within: window)
+                } == true
                 self.publishError(Self.reclassifiedForCredentialRefusal(
-                    info, refusal: self.sessionRequestHeaders.recentCredentialRefusal(
-                        within: HLSVideoEngine.rateLimitVerdictWindowSeconds)))
+                    info, refusal: fabricated ? nil : self.sessionRequestHeaders.recentCredentialRefusal(within: window)))
             }
             .store(in: &cancellables)
         didReachEnd

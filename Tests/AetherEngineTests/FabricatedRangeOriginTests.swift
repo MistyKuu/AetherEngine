@@ -146,6 +146,16 @@ struct FabricatedRangeOriginTests {
         #expect(AetherEngine.reclassifiedForFabricatedRanges(refused, caught: true) == refused)
     }
 
+    @Test("an older refusal does not hide that the origin fabricates ranges")
+    func fabricatedBytesOutrankAnOlderRefusal() {
+        let refusal = RequestHeaderStore.CredentialRefusal(status: 403, revision: 0, at: Date())
+        #expect(HLSVideoEngine.readErrorCause(fabricated: true, readsInOrder: false, refusal: refusal) == .fabricatedRanges)
+        #expect(HLSVideoEngine.readErrorCause(fabricated: true, readsInOrder: true, refusal: refusal) == .refusedCredential(refusal))
+        #expect(HLSVideoEngine.readErrorCause(fabricated: false, readsInOrder: false, refusal: refusal) == .refusedCredential(refusal))
+        #expect(HLSVideoEngine.readErrorCause(fabricated: true, readsInOrder: true, refusal: nil) == .fabricatedRanges)
+        #expect(HLSVideoEngine.readErrorCause(fabricated: false, readsInOrder: false, refusal: nil) == .source)
+    }
+
     @Test("a caught origin explains failures for a while, then no longer")
     func registryWindow() {
         let url = URL(string: "http://origin.invalid/registry-958.ts")!
