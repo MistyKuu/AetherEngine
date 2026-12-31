@@ -180,6 +180,11 @@ protocol HLSSegmentProvider: AnyObject {
     /// Same rationale as the live gate - AVPlayer treats an empty first playlist as a broken asset.
     func waitForSequentialStartupSegments(timeout: TimeInterval) -> Bool
 
+    /// Where the item of a sequential append playlist starts, in seconds of what the playlist lists.
+    /// nil for every other playlist. AVPlayer takes a growing playlist for a broadcast and joins it
+    /// near its end, which on a fast archive is tens of seconds into the programme.
+    var sequentialStartOffset: Double? { get }
+
     /// AE#446 round 2: the live source has stopped and the consumer still has resident segments ahead
     /// of it, so the served window is a finite asset until the source comes back. See
     /// `VideoSegmentProvider.liveOutageEndlist` for why nothing short of ENDLIST keeps AVPlayer fetching.
@@ -282,6 +287,7 @@ extension HLSSegmentProvider {
     var liveEdgeCushionSeconds: Double? { nil }
     func waitForLiveSegment(index: Int, timeout: TimeInterval) -> Bool { true }
     func waitForSequentialStartupSegments(timeout: TimeInterval) -> Bool { true }
+    var sequentialStartOffset: Double? { nil }
     var liveBlockingReloadHoldSeconds: TimeInterval { 18.0 }
     var liveOutageEndlist: Bool { false }
     func notePlaylistBuild() -> (visibleCount: Int, firstVisible: Int, refreshCounter: Int, endlistAdded: Bool, discontinuitySequence: Int) {
@@ -2875,6 +2881,9 @@ final class HLSLocalServer: @unchecked Sendable {
             // the playlist it served begins. Stating it is the whole fix; measuring it afterwards is
             // what put a correctly placed item through a correcting seek.
             provider.noteServedLiveRejoinPlacement(timeOffset: offset, firstVisible: firstVisible)
+        }
+        if let offset = provider.sequentialStartOffset {
+            lines.append("#EXT-X-START:TIME-OFFSET=\(String(format: "%.3f", offset)),PRECISE=YES")
         }
         if typeIsLive {
             // Refresh counter keeps consecutive polls byte-distinct, which is worth having against any

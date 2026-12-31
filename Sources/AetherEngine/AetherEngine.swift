@@ -6853,10 +6853,13 @@ public final class AetherEngine: ObservableObject {
         isSourceSeekable = probeOpened ? probe.isSourceSeekable : nil
         if !options.isLive, isSourceSeekable == false {
             // The byte source and AVPlayer must mount at the same place. A container duration
-            // does not make a saved position reachable on a forward-only source.
-            startPosition = nil
+            // does not make a saved position reachable on a forward-only source. A sequential session
+            // produces from 0 and can start its item a little further in.
+            let reachable = options.sequentialOrigin
+                ? VideoSegmentProvider.sequentialStart(asked: startPosition ?? 0) : 0
+            startPosition = reachable > VideoSegmentProvider.sequentialBeginningSeconds ? reachable : nil
             positionUnderReconstruction = nil
-            clock.currentTime = 0
+            clock.currentTime = startPosition ?? 0
         }
 
         // sourceVideoFormat = what's in the file; videoFormat = what the panel shows (published after

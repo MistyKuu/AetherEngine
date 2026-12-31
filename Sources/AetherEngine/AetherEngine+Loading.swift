@@ -2341,16 +2341,12 @@ extension AetherEngine {
         // forwardBufferDuration default (4 s): deep buffer lets AVPlayer race to the live edge and hit the transcode warm-up gap head-on (-12888); 4 s PACES consumption. Verified: 8 s worsened startup pause (8-10 s vs ~1 s).
         // Live REJOIN: skip initial seek so AVPlayer picks edge-minus-holdback instead; seek-to-0 against the re-served backlog wedged the reloaded item in waitingToPlay (device repro: tvOS 26, Jellyfin stream.ts). See LiveReloadPolicy.
         // Sequential append playlist: AVPlayer treats the growing playlist as an EVENT and
-        // defaults to edge-minus-holdback (~6 s in on a fresh session, more once the producer
-        // has raced ahead). The load-time seek to 0 fires before readyToPlay and the item
-        // re-anchors to the edge default afterwards, so queue a post-readiness seek through
-        // the #127 replay instead - every segment stays retained, so 0 is always reachable.
-        // A declared start position does not exempt it: the session produces from byte 0 either
-        // way (HLSVideoEngine drops the resume anchor for a sequential origin), so leaving the
-        // item on the EVENT edge default would start it mid-archive with no way back.
-        if !isLive, loadedOptions.sequentialOrigin {
-            pendingPreReadySeek = PendingPreReadySeek(seconds: 0.0, origin: .host)
-        }
+        // defaults to edge-minus-holdback, tens of seconds in on an archive that arrives fast. The
+        // playlist states the start itself (`VideoSegmentProvider.sequentialStartOffset`), so no seek
+        // is queued here: a seek to 0 was refused by the resident check once the producer had raced
+        // ahead, and the item stayed where AVPlayer had joined.
+        let startPosition = loadedOptions.sequentialOrigin && !isLive
+            ? VideoSegmentProvider.sequentialStart(asked: startPosition ?? 0) : startPosition
         // AE#851: build the first live window BEFORE AVPlayer is handed the item. Withheld behind the
         // playlist request instead, the wait runs on AVPlayer's playlist timer, which gives up after
         // about 20 s on tvOS (-16839, measured in the simulator) and failed every cushion a 1x origin

@@ -786,6 +786,8 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     private let servesSegmentsProgressively: Bool
     /// Sequential-origin session: playlist grows with finalized real durations (see _seqDurations).
     private let sequentialAppendPlaylist: Bool
+    /// Where the host asked a sequential session to start, 0 for the beginning.
+    private let sequentialStartSeconds: Double
     /// Drives both playlist firstVisible and cache eviction cutoff so they never drift.
     private let baseLiveWindowSizing: LiveWindowSizing
     private let nativeLiveDVRPolicy: LiveDVRRetentionPolicy?
@@ -1321,6 +1323,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         isLive: Bool = false,
         servesSegmentsProgressively: Bool = true,
         sequentialAppendPlaylist: Bool = false,
+        sequentialStartSeconds: Double = 0,
         liveWindowSizing: LiveWindowSizing = LiveWindowSizing(targetSegmentDurationSeconds: 4.0, dvrWindowSeconds: nil),
         nativeLiveDVRPolicy: LiveDVRRetentionPolicy? = nil,
         allowsBoundedDegradedStart: Bool = false,
@@ -1366,6 +1369,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         self.isLive = isLive
         self.servesSegmentsProgressively = servesSegmentsProgressively
         self.sequentialAppendPlaylist = sequentialAppendPlaylist
+        self.sequentialStartSeconds = Self.sequentialStart(asked: sequentialStartSeconds)
         self.baseLiveWindowSizing = liveWindowSizing
         self.nativeLiveDVRPolicy = nativeLiveDVRPolicy
         self.allowsBoundedDegradedStart = allowsBoundedDegradedStart
@@ -1609,6 +1613,30 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         firstSegmentCondition.unlock()
     }
 
+    /// How far into a sequential source a start may lie. The source is read from byte 0, so everything
+    /// before the start is fetched first; a later place is the host's to ask the source for.
+    static let sequentialStartReachSeconds = 90.0
+
+    /// The beginning, as AVPlayer accepts it: a start of exactly 0 counts as none given, and the item
+    /// joins near the end of the growing playlist. Shorter than any frame, so no picture is skipped.
+    static let sequentialBeginningSeconds = 0.01
+
+    static func sequentialStart(asked: Double) -> Double {
+        guard asked.isFinite, asked > sequentialBeginningSeconds, asked <= sequentialStartReachSeconds else {
+            return sequentialBeginningSeconds
+        }
+        return asked
+    }
+
+    /// The start is listed once the playlist runs past it. A source that ends or stalls before it
+    /// starts at its beginning.
+    var sequentialStartOffset: Double? {
+        guard sequentialAppendPlaylist else { return nil }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _seqAdvertisedSeconds > sequentialStartSeconds ? sequentialStartSeconds : Self.sequentialBeginningSeconds
+    }
+
     /// Hold the first media playlist until the startup segment exists (mirrors the live gate:
     /// an empty playlist is a broken asset to AVPlayer, which never re-polls it). A fast
     /// archive origin cuts the first segments within a second. With one entry advertised, hold
@@ -1622,7 +1650,8 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         while true {
             stateLock.lock()
             let released = _seqAdvertisableCount >= Self.sequentialStartupSegments
-            let covered = Self.sequentialStartupCoversFirstReload(advertisedSeconds: _seqAdvertisedSeconds,
+                && _seqAdvertisedSeconds > sequentialStartSeconds
+            let covered = Self.sequentialStartupCoversFirstReload(advertisedSeconds: _seqAdvertisedSeconds - sequentialStartSeconds,
                                                                   longestSegment: _seqLongestAdvertised)
             let comfortEnd = _seqFirstAdvertisedAt?.addingTimeInterval(sequentialStartupComfort)
             let ended = _seqEnded

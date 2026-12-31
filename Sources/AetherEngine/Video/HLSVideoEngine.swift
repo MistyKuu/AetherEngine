@@ -2667,11 +2667,14 @@ public final class HLSVideoEngine: @unchecked Sendable {
             // idx > 0, and the append playlist (which requires reports contiguous from 0)
             // would drop every one of them and serve an empty asset. Produce from 0 and say so;
             // seeking into an archive means re-requesting it with a shifted start timestamp.
+            // A start near the beginning is honoured by the playlist instead: it is produced from 0 and
+            // the item is placed at the start (`sequentialStartOffset`).
             if sequentialOriginPinsProducerToZero {
                 EngineLog.emit(
-                    "[HLSVideoEngine] sequential origin ignores startPosition="
-                    + "\(String(format: "%.2f", startSeconds))s: only byte 0 is addressable, "
-                    + "producing from the beginning",
+                    "[HLSVideoEngine] sequential origin, startPosition="
+                    + "\(String(format: "%.2f", startSeconds))s: only byte 0 is addressable, producing from the "
+                    + "beginning, the item starts at "
+                    + "\(String(format: "%.2f", VideoSegmentProvider.sequentialStart(asked: startSeconds)))s",
                     category: .session
                 )
             } else {
@@ -2773,6 +2776,12 @@ public final class HLSVideoEngine: @unchecked Sendable {
         self.storeDiskLink = storeDiskLink.value
         self.cache = segmentCache
         restartLock.unlock()
+        // The producer parks a window ahead of the last segment asked for, and nobody asks before the
+        // first playlist is out. That playlist waits for the start, so the start is the first target.
+        if sequentialOriginPinsProducerToZero {
+            let start = VideoSegmentProvider.sequentialStart(asked: initialStartSeconds ?? 0)
+            segmentCache.declareTarget(segmentIndexForPlaylistTime(start))
+        }
         onSessionCacheStatusChanged?(sessionCacheStatus())
         let requestedBudgetDescription = budget.requestedBytes
             .map { "\($0 / (1 << 20)) MiB" } ?? "automatic"
@@ -3298,6 +3307,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             // divide the cut target (1.92 s GOPs vs a 4.0 s plan put every segment's media up
             // to 1.9 s outside its advertised window; AVPlayer visibly jumped at each resync).
             sequentialAppendPlaylist: sequentialOrigin && !isLiveSession,
+            sequentialStartSeconds: initialStartSeconds ?? 0,
             liveWindowSizing: LiveWindowSizing(
                 targetSegmentDurationSeconds: liveCutTargetSeconds,
                 dvrWindowSeconds: dvrWindowSeconds,
