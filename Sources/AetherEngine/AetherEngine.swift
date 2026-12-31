@@ -10518,7 +10518,7 @@ public final class AetherEngine: ObservableObject {
         let interrupted = audioInterruptionActive && nativeHost?.avPlayer.rate == 0
         let step = Self.pictureLossStep(
             loss, external: playerIsExternalNow, receiverKeepsTheSound: receiverKeepsTheSound,
-            interrupted: interrupted, playing: nativeHost?.transportIntentIsPlaying ?? false)
+            interrupted: interrupted, playing: nativeHost?.playsAfterSwap ?? false)
         switch step {
         case .wait: return
         case .comeBack: forgetPictureLoss()

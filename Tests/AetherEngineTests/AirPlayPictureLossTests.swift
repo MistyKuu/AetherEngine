@@ -28,8 +28,7 @@ struct AirPlayPictureLossTests {
     func anotherAppsSound() async throws {
         let cast = try await Cast()
         defer { cast.end() }
-        cast.engine.noteAudioInterruptionBegan()
-        cast.engine.nativeHost?.avPlayer.pause()
+        try await cast.systemStops()
         cast.pictureLeaves()
         try await Task.sleep(for: .seconds(AetherEngine.pictureLossGraceSeconds + 1))
         #expect(cast.engine.airPlayActive)
@@ -72,13 +71,29 @@ struct AirPlayPictureLossTests {
     func interruptionWithoutAnEnd() async throws {
         let cast = try await Cast()
         defer { cast.end() }
-        cast.engine.noteAudioInterruptionBegan()
-        cast.engine.nativeHost?.avPlayer.pause()
+        try await cast.systemStops()
         cast.pictureLeaves()
         try await Task.sleep(for: .seconds(AetherEngine.pictureLossGraceSeconds + 1))
         #expect(cast.itemsSinceCast.isEmpty, "\(cast.itemsSinceCast)")
         cast.engine.play()
         try await waitFor { cast.itemsSinceCast.count == 1 }
+        #expect(cast.itemsSinceCast.first?.host == cast.receiverAddress.host)
+    }
+
+    @Test("an interruption that ends without a resume leaves the film paused, until the user plays",
+          .enabled(if: Self.hasNetwork))
+    func endsWithoutAResume() async throws {
+        let cast = try await Cast()
+        defer { cast.end() }
+        try await cast.systemStops()
+        cast.pictureLeaves()
+        _ = cast.engine.noteAudioInterruptionEnded()
+        cast.engine.settlePictureLossLater()
+        try await Task.sleep(for: .seconds(AetherEngine.pictureLossGraceSeconds + 1))
+        #expect(cast.itemsSinceCast.isEmpty, "\(cast.itemsSinceCast)")
+        #expect(cast.engine.currentAVPlayer?.rate == 0)
+        cast.engine.play()
+        try await waitFor { cast.itemsSinceCast.count == 1 && cast.engine.currentAVPlayer?.rate != 0 }
         #expect(cast.itemsSinceCast.first?.host == cast.receiverAddress.host)
     }
 
@@ -211,6 +226,15 @@ struct AirPlayPictureLossTests {
         func end() {
             engine.stop()
             try? FileManager.default.removeItem(at: film)
+        }
+
+        /// The system stops the player for another app. The intent to play outlives that, unlike a pause.
+        func systemStops() async throws {
+            let host = try #require(engine.nativeHost)
+            engine.noteAudioInterruptionBegan()
+            host.avPlayer.pause()
+            try await waitFor { !host.playIntent }
+            host.playIntent = true
         }
 
         func pictureLeaves() {

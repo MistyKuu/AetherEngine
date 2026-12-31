@@ -21,7 +21,7 @@ struct LiveSourceRounds {
 
     private var played: [SHA256.Digest: Int] = [:]
     private var order: [SHA256.Digest] = []
-    private var newInARow: Set<SHA256.Digest> = []
+    private(set) var newInARow: Set<SHA256.Digest> = []
     private var lastSeconds: Double?
     private var isBehindStep = false
     private var rounds = 0
@@ -81,6 +81,7 @@ struct LiveSourceRounds {
     private mutating func new(_ keyframe: SHA256.Digest) -> Finding {
         isBehindStep = false
         rounds = 0
+        guard newInARow.count < Self.keyframesOfNewMedia else { return .nothing }
         newInARow.insert(keyframe)
         guard newInARow.count == Self.keyframesOfNewMedia else { return .nothing }
         hasOpenedAgain = false

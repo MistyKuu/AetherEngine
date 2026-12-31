@@ -527,7 +527,7 @@ final class NativeAVPlayerHost {
     /// One-shot guard; route capability check runs after first .playing, not readyToPlay -- early sampling false-positived the downmix warning on stereo-idle sinks (issue #24).
     private var didSampleSettledRoute = false
     /// Latched transport intent; the readyToPlay observer re-asserts it if play() was swallowed during a replaceCurrentItem swap (keepNativeHost reload: AVPlayer drops rate to 0 and parks at readyToPlay+paused forever).
-    @Published private(set) var playIntent = false
+    @Published var playIntent = false
     /// AE#1427: when a call or an unplugged output stopped a playing session, nil otherwise. `playIntent` stays
     /// true through such a stop (#122), because the resume after the call reads it. AVPlayer does the stopping,
     /// so an item mounted in the meantime would start again without this.

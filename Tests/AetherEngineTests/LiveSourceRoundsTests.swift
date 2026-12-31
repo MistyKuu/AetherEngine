@@ -46,6 +46,14 @@ struct LiveSourceRoundsTests {
         #expect(channel.air(20..<23, at: 0).contains(.stuck))
     }
 
+    @Test("a channel that goes on is reported new once and leaves nothing behind")
+    func goesOn() {
+        var channel = Channel()
+        let found = channel.air(0..<500, at: 0)
+        #expect(found.filter { $0 == .newMedia }.count == 1)
+        #expect(channel.rounds.newInARow.count == LiveSourceRounds.keyframesOfNewMedia)
+    }
+
     @Test("two new keyframes are not yet new media")
     func newMedia() {
         var channel = Channel()
