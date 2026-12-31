@@ -2383,8 +2383,14 @@ final class SoftwarePlaybackHost {
             onInitialReposition?(sourceStart)
             // #254: same off-main, deadline-bounded reposition the transport seek uses. A resume into a
             // remote source that has to scan for its landing would otherwise block the main thread here.
-            let outcome = await reposition(dem, sourceStart, Self.seekBudgetSeconds, seekQueue,
-                                           { [weak self] in self?.stopRequested ?? true })
+            // A source that cannot seek is read up to the place instead (a sequential archive).
+            let superseded: @Sendable () -> Bool = { [weak self] in self?.stopRequested ?? true }
+            let videoStream = videoStreamIndex
+            let outcome = dem.isSourceSeekable
+                ? await reposition(dem, sourceStart, Self.seekBudgetSeconds, seekQueue, superseded)
+                : await BlockingWork.detached(priority: .userInitiated) {
+                    dem.readForward(to: sourceStart, videoStream: videoStream, isSuperseded: superseded)
+                }.value
             // Like the others (the audio route choice, the cache setup, the primer wait), this
             // suspension is a place a stop() can land mid-load. Arming the clock and publishing isReady on a session already torn down would
             // hand the engine a host it has stopped.

@@ -4014,6 +4014,44 @@ public final class Demuxer: @unchecked Sendable {
         }
     }
 
+    /// Reads a source that cannot seek up to `seconds` and holds the packets from the last video keyframe at
+    /// or before it, so the next reads start the way they do after a seek. Everything in front is dropped
+    /// undecoded. Blocks on the source, one packet per lock: call it off the main thread. A source that ends
+    /// first keeps its last keyframe on.
+    func readForward(to seconds: Double, videoStream: Int32,
+                     isSuperseded: @Sendable () -> Bool = { false }) -> RepositionOutcome {
+        var held: [UnsafeMutablePointer<AVPacket>] = []
+        func dropHeld() {
+            for packet in held {
+                var owned: UnsafeMutablePointer<AVPacket>? = packet
+                trackedPacketFree(&owned)
+            }
+            held.removeAll()
+        }
+        let timeBase = withStream(at: videoStream) { $0.pointee.time_base } ?? AVRational(num: 1, den: 90_000)
+        while true {
+            if isSuperseded() {
+                dropHeld()
+                return .superseded
+            }
+            guard let packet = try? readPacket() else { break }
+            guard packet.pointee.stream_index == videoStream else {
+                held.append(packet)
+                continue
+            }
+            if packet.pointee.flags & AV_PKT_FLAG_KEY != 0 {
+                dropHeld()
+            }
+            held.append(packet)
+            let stamp = packet.pointee.pts == Int64.min ? packet.pointee.dts : packet.pointee.pts
+            guard stamp != Int64.min else { continue }
+            if Double(stamp) * Double(timeBase.num) / Double(timeBase.den) >= seconds { break }
+        }
+        guard !held.isEmpty else { return .stalled }
+        accessLock.withLock { peekedPackets.insert(contentsOf: held, at: 0) }
+        return .landed
+    }
+
     /// Caller holds `accessLock`.
     private func dropPeekedPacketsLocked() {
         for held in peekedPackets {
