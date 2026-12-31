@@ -2667,8 +2667,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
             // idx > 0, and the append playlist (which requires reports contiguous from 0)
             // would drop every one of them and serve an empty asset. Produce from 0 and say so;
             // seeking into an archive means re-requesting it with a shifted start timestamp.
-            // A start near the beginning is honoured by the playlist instead: it is produced from 0 and
-            // the item is placed at the start (`sequentialStartOffset`).
+            // A start near the beginning is honoured by the item instead: the first playlist waits until
+            // it runs past the start, and the mount seek places the item there.
             if sequentialOriginPinsProducerToZero {
                 EngineLog.emit(
                     "[HLSVideoEngine] sequential origin, startPosition="

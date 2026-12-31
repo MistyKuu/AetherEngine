@@ -2342,9 +2342,9 @@ extension AetherEngine {
         // Live REJOIN: skip initial seek so AVPlayer picks edge-minus-holdback instead; seek-to-0 against the re-served backlog wedged the reloaded item in waitingToPlay (device repro: tvOS 26, Jellyfin stream.ts). See LiveReloadPolicy.
         // Sequential append playlist: AVPlayer treats the growing playlist as an EVENT and
         // defaults to edge-minus-holdback, tens of seconds in on an archive that arrives fast. The
-        // playlist states the start itself (`VideoSegmentProvider.sequentialStartOffset`), so no seek
-        // is queued here: a seek to 0 was refused by the resident check once the producer had raced
-        // ahead, and the item stayed where AVPlayer had joined.
+        // mount seek places it, with a target AVPlayer does not take for the default
+        // (`VideoSegmentProvider.sequentialBeginningSeconds`). A seek to 0 queued for later was refused
+        // by the resident check once the producer had raced ahead, and the item stayed near the edge.
         let startPosition = loadedOptions.sequentialOrigin && !isLive
             ? VideoSegmentProvider.sequentialStart(asked: startPosition ?? 0) : startPosition
         // AE#851: build the first live window BEFORE AVPlayer is handed the item. Withheld behind the

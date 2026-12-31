@@ -35,40 +35,23 @@ struct SequentialAppendPlaylistTests {
         )
     }
 
-    private func startTag(_ provider: VideoSegmentProvider) -> String? {
-        HLSLocalServer.buildMediaPlaylistText(provider: provider).split(separator: "\n")
-            .first { $0.hasPrefix("#EXT-X-START") }.map(String.init)
-    }
-
-    /// AVPlayer joins a growing playlist near its end, tens of seconds into an archive that arrives
-    /// fast, and takes an offset of exactly 0 for none.
-    @Test("the item starts at the beginning, whatever has arrived")
-    func startsAtTheBeginning() {
-        let provider = makeProvider()
-        for index in 0..<8 { provider.appendSequentialSegmentDuration(index: index, durationSeconds: 4) }
-        #expect(startTag(provider) == "#EXT-X-START:TIME-OFFSET=0.010,PRECISE=YES")
-    }
-
-    @Test("a start a little further in is listed once the playlist runs past it, and holds the first playlist")
-    func startsAtTheAskedPlace() {
+    @Test("a start a little further in holds the first playlist until the playlist runs past it")
+    func waitsForTheAskedPlace() {
         let provider = makeProvider(startSeconds: 10)
         provider.appendSequentialSegmentDuration(index: 0, durationSeconds: 4)
         provider.appendSequentialSegmentDuration(index: 1, durationSeconds: 6)
-        #expect(startTag(provider) == "#EXT-X-START:TIME-OFFSET=0.010,PRECISE=YES")
         #expect(!provider.waitForSequentialStartupSegments(timeout: 0.05))
         provider.appendSequentialSegmentDuration(index: 2, durationSeconds: 4)
         provider.appendSequentialSegmentDuration(index: 3, durationSeconds: 4)
-        #expect(startTag(provider) == "#EXT-X-START:TIME-OFFSET=10.000,PRECISE=YES")
         #expect(provider.waitForSequentialStartupSegments(timeout: 5))
     }
 
-    @Test("a source that ends before the start plays from its beginning")
+    @Test("a source that ends before the start is served all the same")
     func startPastTheEnd() {
         let provider = makeProvider(startSeconds: 60)
         provider.appendSequentialSegmentDuration(index: 0, durationSeconds: 4)
         provider.markSequentialEnded()
         #expect(provider.waitForSequentialStartupSegments(timeout: 5))
-        #expect(startTag(provider) == "#EXT-X-START:TIME-OFFSET=0.010,PRECISE=YES")
     }
 
     @Test("a place too far to fetch from byte 0 is no start", arguments: [

@@ -1617,8 +1617,9 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// before the start is fetched first; a later place is the host's to ask the source for.
     static let sequentialStartReachSeconds = 90.0
 
-    /// The beginning, as AVPlayer accepts it: a start of exactly 0 counts as none given, and the item
-    /// joins near the end of the growing playlist. Shorter than any frame, so no picture is skipped.
+    /// The beginning, as AVPlayer accepts it for the mount seek: a seek to exactly 0 counts as none, and
+    /// the item joins near the end of the growing playlist, tens of seconds into an archive that arrives
+    /// fast. Shorter than any frame, so no picture is skipped.
     static let sequentialBeginningSeconds = 0.01
 
     static func sequentialStart(asked: Double) -> Double {
@@ -1626,15 +1627,6 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             return sequentialBeginningSeconds
         }
         return asked
-    }
-
-    /// The start is listed once the playlist runs past it. A source that ends or stalls before it
-    /// starts at its beginning.
-    var sequentialStartOffset: Double? {
-        guard sequentialAppendPlaylist else { return nil }
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return _seqAdvertisedSeconds > sequentialStartSeconds ? sequentialStartSeconds : Self.sequentialBeginningSeconds
     }
 
     /// Hold the first media playlist until the startup segment exists (mirrors the live gate:
