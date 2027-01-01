@@ -1127,6 +1127,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                                     dueTimes: [Double]? = nil,
                                     measuresSpeed: Bool = false,
                                     onDelivered: (Int) -> Void = { _ in }) async throws -> BatchOutcome {
+        let segments = segments.map { $0.listed(byQuality: qualities?.plan.current ?? 0) }
         // Resolve request origins before choosing the window. A bad segment URI fails the batch;
         // a bad key URI still matters only if its segment is present.
         let resolved: [(segment: HLSMediaSegment, url: URL, keyURL: URL?)] = try segments.map { segment in

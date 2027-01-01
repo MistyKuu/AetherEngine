@@ -119,6 +119,8 @@ struct HLSInitSection: Hashable {
     /// The AES-128 key in effect at the tag. Its IV is the tag's explicit one, or empty when the
     /// playlist gave none (an encrypted init section has no media sequence number to derive it from).
     let crypt: HLSSegmentCrypt?
+    /// Which quality of the master listed it. Their playlists often use the same relative name.
+    var quality = 0
 }
 
 struct HLSMediaSegment: Equatable {
@@ -133,7 +135,7 @@ struct HLSMediaSegment: Equatable {
     /// Nil when the segment is its whole resource.
     let byteRange: HLSByteRange?
     /// The EXT-X-MAP in effect for this segment, nil for a self-contained (MPEG-TS) segment.
-    let initSection: HLSInitSection?
+    private(set) var initSection: HLSInitSection?
 
     init(uri: String, duration: Double, discontinuityBefore: Bool, crypt: HLSSegmentCrypt? = nil,
          programDateTime: Date? = nil, byteRange: HLSByteRange? = nil, initSection: HLSInitSection? = nil) {
@@ -144,6 +146,12 @@ struct HLSMediaSegment: Equatable {
         self.initSection = initSection
         self.programDateTime = programDateTime
         self.byteRange = byteRange
+    }
+
+    func listed(byQuality quality: Int) -> HLSMediaSegment {
+        var copy = self
+        copy.initSection?.quality = quality
+        return copy
     }
 }
 
