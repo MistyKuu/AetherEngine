@@ -28,6 +28,7 @@ final class AudioTapDecoder: @unchecked Sendable {
     private var anchorPTS: Double?
     private var samplesSinceAnchor: Int64 = 0
 
+    private var codecID = AV_CODEC_ID_NONE
     private var pending: [Float] = []
     private var pendingStartPTS: Double = 0
 
@@ -62,13 +63,15 @@ final class AudioTapDecoder: @unchecked Sendable {
     func open(stream: UnsafeMutablePointer<AVStream>) throws {
         guard let codecpar = stream.pointee.codecpar else { throw TapDecoderError.noCodecParameters }
         timeBase = stream.pointee.time_base
-        guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id) else {
+        codecID = codecpar.pointee.codec_id
+        guard let codec = S302MAudio.decoder(for: codecID) else {
             throw TapDecoderError.unsupportedCodec
         }
         guard let ctx = avcodec_alloc_context3(codec) else { throw TapDecoderError.allocFailed }
         codecContext = ctx
-        guard avcodec_parameters_to_context(ctx, codecpar) >= 0,
-              AudioDecoderOptions.open(ctx, codec) >= 0 else {
+        let copied = avcodec_parameters_to_context(ctx, codecpar) >= 0
+        S302MAudio.prepare(ctx)
+        guard copied, AudioDecoderOptions.open(ctx, codec) >= 0 else {
             avcodec_free_context(&codecContext)
             throw TapDecoderError.openFailed
         }
@@ -78,7 +81,7 @@ final class AudioTapDecoder: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard let ctx = codecContext else { return [] }
-        guard avcodec_send_packet(ctx, packet) >= 0 else { return [] }
+        guard S302MAudio.send(packet, of: codecID, to: ctx) >= 0 else { return [] }
         return receiveAll(ctx)
     }
 

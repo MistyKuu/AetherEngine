@@ -1078,6 +1078,7 @@ public final class Demuxer: @unchecked Sendable {
 
         do {
             try probeStreams(openedCtx)
+            describeS302MSound(openedCtx)
             try refuseEncryptedSamplesWithoutKey(openedCtx)
             try refuseKeysThatDoNotDecrypt(openedCtx)
         } catch {
@@ -1524,6 +1525,7 @@ public final class Demuxer: @unchecked Sendable {
                 if reader.liveBodyIsMP4, isFragmentedMP4Container { fragmentedSegmentSource = reader }
             }
             try probeStreams(ctxPtr!, isLive: isLive)
+            describeS302MSound(ctxPtr!)
             try refuseEncryptedSamplesWithoutKey(ctxPtr!)
             try refuseKeysThatDoNotDecrypt(ctxPtr!)
         } catch {
@@ -1912,8 +1914,10 @@ public final class Demuxer: @unchecked Sendable {
                                           sampleRate: codecpar.pointee.sample_rate,
                                           channels: codecpar.pointee.ch_layout.nb_channels)
             else { continue }
-            found.append(UnresolvableAudioStream(
-                index: i, codec: String(cString: avcodec_get_name(codecpar.pointee.codec_id))))
+            if codecpar.pointee.codec_id != AV_CODEC_ID_S302M {
+                found.append(UnresolvableAudioStream(
+                    index: i, codec: String(cString: avcodec_get_name(codecpar.pointee.codec_id))))
+            }
             codecpar.pointee.codec_type = AVMEDIA_TYPE_ATTACHMENT
             parked.append(i)
         }
@@ -2381,6 +2385,29 @@ public final class Demuxer: @unchecked Sendable {
         accessLock.unlock()
         EngineLog.emit("[Demuxer] AE#1180 " + line, category: .demux)
         return error
+    }
+
+    /// How far the open reads for the first packet of every S302M track, whose channel count only the packets
+    /// carry. They are packets the stream analysis queued, so an interleaved stream costs no extra bytes.
+    static let s302mPacketBudget = 256
+
+    private func describeS302MSound(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
+        guard !openProfile.skipStreamInfo, probeControl == nil else { return }
+        var waiting = Set((0..<Int(ctx.pointee.nb_streams)).compactMap { index -> Int32? in
+            guard let par = ctx.pointee.streams[index]?.pointee.codecpar,
+                  par.pointee.codec_id == AV_CODEC_ID_S302M, par.pointee.ch_layout.nb_channels == 0 else { return nil }
+            return Int32(index)
+        })
+        guard !waiting.isEmpty else { return }
+        try? peekPackets(maxPackets: Self.s302mPacketBudget) { packet in
+            let index = packet.pointee.stream_index
+            guard waiting.contains(index), let par = ctx.pointee.streams[Int(index)]?.pointee.codecpar,
+                  S302MAudio.describe(par, from: packet) else { return waiting.isEmpty }
+            waiting.remove(index)
+            EngineLog.emit("[Demuxer] stream \(index) is S302M sound: \(par.pointee.ch_layout.nb_channels) channels, "
+                           + "\(par.pointee.bits_per_raw_sample) bits", category: .demux)
+            return waiting.isEmpty
+        }
     }
 
     /// AE#1180: refuse an encrypted MP4 opened without keys while it opens, so the load fails with a

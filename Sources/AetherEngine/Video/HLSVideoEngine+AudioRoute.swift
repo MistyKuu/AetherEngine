@@ -84,7 +84,8 @@ extension HLSVideoEngine {
                  AV_CODEC_ID_PCM_S8,
                  AV_CODEC_ID_PCM_ALAW,
                  AV_CODEC_ID_PCM_MULAW,
-                 AV_CODEC_ID_PCM_DVD:
+                 AV_CODEC_ID_PCM_DVD,
+                 AV_CODEC_ID_S302M:
                 return .pcm
             default: return .unsupported
             }

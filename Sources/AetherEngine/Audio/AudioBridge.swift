@@ -378,6 +378,7 @@ final class AudioBridge: @unchecked Sendable {
 
         // 1. Source decoder
         let srcCodecID = srcCodecpar.pointee.codec_id
+        sourceCodecID = srcCodecID
         decoderPacketThreshold = Self.decoderSilencePacketThreshold(for: srcCodecID)
 
         // PCM intermediate format follows the ENCODER (resolved below, after the channel count): EAC3 needs
@@ -392,12 +393,13 @@ final class AudioBridge: @unchecked Sendable {
              AV_CODEC_ID_PCM_S24LE,
              AV_CODEC_ID_PCM_S24BE,
              AV_CODEC_ID_PCM_S32LE,
-             AV_CODEC_ID_PCM_S32BE:
+             AV_CODEC_ID_PCM_S32BE,
+             AV_CODEC_ID_S302M:
             isLosslessSource = true
         default:
             isLosslessSource = false
         }
-        guard let srcCodec = avcodec_find_decoder(srcCodecID) else {
+        guard let srcCodec = S302MAudio.decoder(for: srcCodecID) else {
             throw AudioBridgeError.decoderNotFound(codecID: srcCodecID.rawValue)
         }
         guard let dec = avcodec_alloc_context3(srcCodec) else {
@@ -409,6 +411,7 @@ final class AudioBridge: @unchecked Sendable {
             cleanup()
             throw AudioBridgeError.decoderParametersFailed(code: copyRet)
         }
+        S302MAudio.prepare(dec)
         // DTS-HD MA / HRA carry a lossless XLL extension on top of the mandatory DTS core. Decode the FULL
         // stream: for DTS-HD MA the dca decoder reconstructs the lossless XLL (S32P), which .lossless mode
         // re-encodes bit-perfectly to FLAC; .surroundCompat re-encodes lossy EAC3 either way. An earlier #64
@@ -818,6 +821,7 @@ final class AudioBridge: @unchecked Sendable {
         }
     }
 
+    private let sourceCodecID: AVCodecID
     private let decoderPacketThreshold: Int
 
     /// AE#474: the ENCODER arm's unit. `drainFIFOIntoEncoder(requireFull: true)` cannot encode below
@@ -1383,14 +1387,14 @@ final class AudioBridge: @unchecked Sendable {
 
         // Push one source packet into the decoder and drain its frames.
         func decodeOnePacket(_ pkt: UnsafePointer<AVPacket>) throws {
-            var sendRet = avcodec_send_packet(dec, pkt)
+            var sendRet = S302MAudio.send(pkt, of: sourceCodecID, to: dec)
             if sendRet == FFmpegErr.eagain {
                 // EAGAIN = decoder output queue full (multi-frame packets, e.g. TrueHD bursts): drain, then retry.
                 // Those frames belong to earlier packets, so none of them is compared with this one's time.
                 firstFrameOfPacket = false
                 try receiveDecodedFrames()
                 firstFrameOfPacket = true
-                sendRet = avcodec_send_packet(dec, pkt)
+                sendRet = S302MAudio.send(pkt, of: sourceCodecID, to: dec)
             }
             if sendRet == FFmpegErr.invalidData || sendRet == FFmpegErr.einval {
                 silentPacketsSinceDecode += 1

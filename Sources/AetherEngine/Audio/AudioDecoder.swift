@@ -105,7 +105,7 @@ final class AudioDecoder: @unchecked Sendable {
             channels = 2
         }
 
-        guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id) else {
+        guard let codec = S302MAudio.decoder(for: codecpar.pointee.codec_id) else {
             throw AudioDecoderError.unsupportedCodec
         }
 
@@ -117,6 +117,7 @@ final class AudioDecoder: @unchecked Sendable {
         guard avcodec_parameters_to_context(ctx, codecpar) >= 0 else {
             throw AudioDecoderError.parameterCopyFailed
         }
+        S302MAudio.prepare(ctx)
 
         guard AudioDecoderOptions.open(ctx, codec) >= 0 else {
             throw AudioDecoderError.openFailed
@@ -137,7 +138,7 @@ final class AudioDecoder: @unchecked Sendable {
         guard let ctx = codecContext else { return [] }
         var results: [CMSampleBuffer] = []
 
-        let sendRet = avcodec_send_packet(ctx, packet)
+        let sendRet = S302MAudio.send(packet, of: codecID, to: ctx)
         guard sendRet >= 0 else { return [] }
 
         var frame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
