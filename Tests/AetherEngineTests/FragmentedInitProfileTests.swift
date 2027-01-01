@@ -38,6 +38,55 @@ struct FragmentedInitProfileTests {
         #expect(!opened.carriesOn(into: defaults))
     }
 
+    /// The fixture's init with an edit list that skips `start` put in front of its `mdia`.
+    private static func skipping(_ start: UInt32, delay: UInt32? = nil) throws -> Data {
+        var out = FragmentedMP4LiveFixture.initSection(.video)
+        if let old = out.range(of: Data("edts".utf8)) { out.replaceSubrange(old, with: Data("free".utf8)) }
+        func box(_ type: String, _ payload: [UInt8]) -> [UInt8] {
+            InitSegmentBoxes.bigEndian(UInt32(payload.count + 8)) + Array(type.utf8) + payload
+        }
+        var elst: [UInt8] = [0, 0, 0, 0]
+        elst += InitSegmentBoxes.bigEndian(delay == nil ? 1 : 2)
+        if let delay {
+            elst += InitSegmentBoxes.bigEndian(delay)
+            elst += [0xFF, 0xFF, 0xFF, 0xFF, 0, 1, 0, 0]
+        }
+        elst += [0, 0, 0, 0]
+        elst += InitSegmentBoxes.bigEndian(start)
+        elst += [0, 1, 0, 0]
+        let edts = box("edts", box("elst", elst))
+        let mdia = try #require(out.range(of: Data("mdia".utf8))).lowerBound - 4
+        out.insert(contentsOf: edts, at: mdia)
+        for box in ["moov", "trak"] {
+            let at = try #require(out.range(of: Data(box.utf8))).lowerBound - 4
+            let size = InitSegmentBoxes.readUInt32BE([UInt8](out), at: at) + UInt32(edts.count)
+            out.replaceSubrange(at..<at + 4, with: InitSegmentBoxes.bigEndian(size))
+        }
+        return out
+    }
+
+    @Test("qualities that skip another start go on with their decode times moved")
+    func otherOrderCarriesOn() throws {
+        let ordered = try #require(FragmentedInitProfile(Self.skipping(1_024)))
+        let plain = try #require(FragmentedInitProfile(Self.skipping(0)))
+        #expect(ordered.skippedStart == 1_024 && plain.skippedStart == 0)
+        #expect(ordered.carriesOn(into: plain) && plain.carriesOn(into: ordered))
+        #expect(ordered.pictureShift(for: plain) == 1_024 && plain.pictureShift(for: ordered) == -1_024)
+        let delayed = try #require(FragmentedInitProfile(Self.skipping(1_024, delay: 3_840)))
+        let delayedPlain = try #require(FragmentedInitProfile(Self.skipping(0, delay: 3_840)))
+        #expect(delayed.carriesOn(into: delayedPlain) && delayed.pictureShift(for: delayedPlain) == 1_024)
+        #expect(!delayed.carriesOn(into: plain), "the delay would be lost")
+        let segment = FragmentedMP4LiveFixture.fragment(.video, index: 1, decodeTime: 90_000)
+            + FragmentedMP4LiveFixture.fragment(.video, index: 2, decodeTime: 120_000)
+        let moved = try #require(ordered.moved(segment, by: 1_024))
+        #expect(moved == FragmentedMP4LiveFixture.fragment(.video, index: 1, decodeTime: 91_024)
+            + FragmentedMP4LiveFixture.fragment(.video, index: 2, decodeTime: 121_024))
+        #expect(ordered.pictureStart(ofSegment: moved) == plain.pictureStart(ofSegment: segment))
+        #expect(ordered.moved(segment, by: 0) == segment)
+        #expect(ordered.moved(segment, by: -90_000) != nil)
+        #expect(ordered.moved(segment, by: -90_001) == nil)
+    }
+
     @Test("an init without a picture, or one that is cut off, says nothing")
     func unreadable() {
         #expect(FragmentedInitProfile(FragmentedMP4LiveFixture.initSection(.audio)) == nil)

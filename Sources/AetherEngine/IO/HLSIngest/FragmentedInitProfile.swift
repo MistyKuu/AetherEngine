@@ -69,6 +69,7 @@ struct FragmentedInitProfile: Equatable, Sendable {
         let id: UInt32
         let handler: String
         let timescale: UInt32
+        /// A picture's without the start it skips.
         let edits: [UInt8]
         let fragmentDefaults: [UInt8]
         let sampleEntry: String
@@ -81,6 +82,8 @@ struct FragmentedInitProfile: Equatable, Sendable {
     let tracks: [Track]
     let picture: LivePictureConfig
     let pictureTrackID: UInt32
+    /// Media time the picture's edit list skips at the start.
+    let skippedStart: Int64
 
     private static let pictureEntries = ["avc1": false, "avc3": false, "hvc1": true, "hev1": true]
     private static let visualEntryBytes = 78
@@ -95,22 +98,23 @@ struct FragmentedInitProfile: Equatable, Sendable {
         guard let moov = init_.moov else { return nil }
         let extends = init_.child(moov, "mvex").map { init_.boxes($0.payload, $0.end).filter { $0.type == "trex" } } ?? []
         var tracks: [Track] = []
-        var picture: (LivePictureConfig, UInt32)?
+        var picture: (LivePictureConfig, UInt32, Int64)?
         for trak in init_.boxes(moov.payload, moov.end) where trak.type == "trak" {
             guard let parsed = Self.track(trak, in: init_, extends: extends) else { return nil }
             tracks.append(parsed.track)
             guard let config = parsed.picture else { continue }
             guard picture == nil else { return nil }
-            picture = (config, parsed.track.id)
+            picture = (config, parsed.track.id, parsed.skipped)
         }
         guard let picture else { return nil }
         self.tracks = tracks
         self.picture = picture.0
         pictureTrackID = picture.1
+        skippedStart = picture.2
     }
 
     private static func track(_ trak: InitSegmentBoxes.Box, in boxes: InitSegmentBoxes, extends: [InitSegmentBoxes.Box])
-        -> (track: Track, picture: LivePictureConfig?)? {
+        -> (track: Track, picture: LivePictureConfig?, skipped: Int64)? {
         guard let tkhd = boxes.child(trak, "tkhd"), let mdia = boxes.child(trak, "mdia"),
               let mdhd = boxes.child(mdia, "mdhd"), let hdlr = boxes.child(mdia, "hdlr"),
               let minf = boxes.child(mdia, "minf"), let stbl = boxes.child(minf, "stbl"),
@@ -123,16 +127,17 @@ struct FragmentedInitProfile: Equatable, Sendable {
         let edits = boxes.child(trak, "edts").map { Array(boxes.bytes[$0.payload..<$0.end]) } ?? []
         let defaults = extends.first { boxes.u32($0.payload + 4) == id }
             .map { Array(boxes.bytes[$0.payload..<$0.end]) } ?? []
-        func made(sound: [UInt8], nalLengthSize: Int) -> Track {
+        func made(edits: [UInt8], sound: [UInt8], nalLengthSize: Int) -> Track {
             Track(id: id, handler: handler, timescale: timescale, edits: edits, fragmentDefaults: defaults,
                   sampleEntry: entry.type, sound: sound, nalLengthSize: nalLengthSize)
         }
         guard handler == "vide" else {
-            return (made(sound: soundConfiguration(entry, in: boxes), nalLengthSize: 0), nil)
+            return (made(edits: edits, sound: soundConfiguration(entry, in: boxes), nalLengthSize: 0), nil, 0)
         }
         guard let config = pictureConfig(entry, in: boxes), let size = config.nalLengthSize,
               !config.lengthPrefixedParameterSets.isEmpty else { return nil }
-        return (made(sound: [], nalLengthSize: size), config)
+        let (skipped, rest) = startSkipped(edits)
+        return (made(edits: rest, sound: [], nalLengthSize: size), config, skipped)
     }
 
     private static func pictureConfig(_ entry: InitSegmentBoxes.Box, in boxes: InitSegmentBoxes) -> LivePictureConfig? {
@@ -184,10 +189,44 @@ struct FragmentedInitProfile: Equatable, Sendable {
         return [objectType] + esds[at..<at + length]
     }
 
+    /// What to add to the decode times of `next`'s picture so that its edit list does what this one's does. A quality
+    /// without reordered pictures skips no start, one with them skips the first composition offset.
+    func pictureShift(for next: FragmentedInitProfile) -> Int64 {
+        skippedStart - next.skippedStart
+    }
+
     /// Where the picture of a media segment starts on the demuxer's clock: the decode time of its first fragment
     /// less the start the track's edit list skips. Nil when the segment does not say.
     func pictureStart(ofSegment bytes: Data) -> Int64? {
         let segment = [UInt8](bytes.prefix(Self.fragmentHeaderScanBytes))
+        guard let time = pictureTimes(in: segment).first else { return nil }
+        return Self.read(time, in: segment) - skippedStart
+    }
+
+    /// The segment with its picture's decode times moved. Nil when one of them cannot hold the result.
+    func moved(_ segment: Data, by shift: Int64) -> Data? {
+        guard shift != 0 else { return segment }
+        var bytes = [UInt8](segment)
+        for time in pictureTimes(in: bytes) {
+            let next = Self.read(time, in: bytes) + shift
+            guard next >= 0, time.count == 8 || next <= Int64(UInt32.max) else { return nil }
+            bytes.replaceSubrange(time, with: time.count == 8
+                ? InitSegmentBoxes.bigEndian64(UInt64(next)) : InitSegmentBoxes.bigEndian(UInt32(next)))
+        }
+        return Data(bytes)
+    }
+
+    private static let fragmentHeaderScanBytes = 256 * 1024
+
+    private static func read(_ time: Range<Int>, in bytes: [UInt8]) -> Int64 {
+        time.count == 8
+            ? Int64(truncatingIfNeeded: InitSegmentBoxes.readUInt64BE(bytes, at: time.lowerBound) & (UInt64(1) << 62 - 1))
+            : Int64(InitSegmentBoxes.readUInt32BE(bytes, at: time.lowerBound))
+    }
+
+    /// Where the decode times of the picture's fragments stand, 4 or 8 bytes each.
+    private func pictureTimes(in segment: [UInt8]) -> [Range<Int>] {
+        var out: [Range<Int>] = []
         for moof in InitSegmentBoxes.children(segment, from: 0, to: segment.count) where moof.type == "moof" {
             for traf in InitSegmentBoxes.children(segment, from: moof.payload.lowerBound, to: moof.payload.upperBound)
             where traf.type == "traf" {
@@ -195,36 +234,32 @@ struct FragmentedInitProfile: Equatable, Sendable {
                 guard let tfhd = parts.first(where: { $0.type == "tfhd" })?.payload, tfhd.count >= 8,
                       InitSegmentBoxes.readUInt32BE(segment, at: tfhd.lowerBound + 4) == pictureTrackID,
                       let tfdt = parts.first(where: { $0.type == "tfdt" })?.payload, tfdt.count >= 8 else { continue }
-                let isLong = segment[tfdt.lowerBound] == 1
-                guard !isLong || tfdt.count >= 12 else { return nil }
-                let time = isLong
-                    ? Int64(bitPattern: InitSegmentBoxes.readUInt64BE(segment, at: tfdt.lowerBound + 4))
-                    : Int64(InitSegmentBoxes.readUInt32BE(segment, at: tfdt.lowerBound + 4))
-                return time - skippedStart
+                let bytes = segment[tfdt.lowerBound] == 1 ? 8 : 4
+                guard tfdt.count >= 4 + bytes else { continue }
+                out.append(tfdt.lowerBound + 4..<tfdt.lowerBound + 4 + bytes)
             }
-            return nil
         }
-        return nil
+        return out
     }
 
-    private static let fragmentHeaderScanBytes = 256 * 1024
-
-    /// The media time of the one edit that plays something, zero without an edit list.
-    private var skippedStart: Int64 {
-        guard let edits = tracks.first(where: { $0.id == pictureTrackID })?.edits, !edits.isEmpty,
-              let elst = InitSegmentBoxes.children(edits, from: 0, to: edits.count).first(where: { $0.type == "elst" })?.payload,
-              elst.count >= 8 else { return 0 }
-        let isLong = edits[elst.lowerBound] == 1
-        let entryBytes = isLong ? 20 : 12
+    /// The start an edit list skips, and the rest of the list, which is empty when it does nothing else. A delay in
+    /// front of the one edit that plays belongs to the rest.
+    private static func startSkipped(_ edits: [UInt8]) -> (skipped: Int64, rest: [UInt8]) {
+        guard let elst = InitSegmentBoxes.children(edits, from: 0, to: edits.count).first(where: { $0.type == "elst" })?.payload,
+              elst.count >= 8 else { return (0, edits) }
         let count = Int(InitSegmentBoxes.readUInt32BE(edits, at: elst.lowerBound + 4))
-        for index in 0..<min(count, (elst.count - 8) / entryBytes) {
-            let entry = elst.lowerBound + 8 + index * entryBytes
-            let time = isLong
-                ? Int64(bitPattern: InitSegmentBoxes.readUInt64BE(edits, at: entry + 8))
-                : Int64(Int32(bitPattern: InitSegmentBoxes.readUInt32BE(edits, at: entry + 4)))
-            if time >= 0 { return time }
-        }
-        return 0
+        let timeBytes = edits[elst.lowerBound] == 1 ? 8 : 4
+        let entryBytes = 2 * timeBytes + 4
+        guard count <= (elst.count - 8) / entryBytes else { return (0, edits) }
+        let playing = (0..<count)
+            .map { elst.lowerBound + 8 + $0 * entryBytes + timeBytes }
+            .filter { edits[$0] & 0x80 == 0 }
+        guard playing.count == 1, let at = playing.first else { return (0, edits) }
+        let skipped = read(at..<at + timeBytes, in: edits)
+        guard count > 1 else { return (skipped, []) }
+        var rest = edits
+        rest.replaceSubrange(at..<at + timeBytes, with: [UInt8](repeating: 0, count: timeBytes))
+        return (skipped, rest)
     }
 }
 

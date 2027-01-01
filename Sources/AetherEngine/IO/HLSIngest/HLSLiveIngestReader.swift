@@ -307,6 +307,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     private var openedProfile: FragmentedInitProfile?
     /// Whether the init sections of the qualities describe one stream. Nil until two of them were seen.
     private var qualitiesShareStream: Bool?
+    /// What the decode times of the quality in the stream are moved by.
+    private var pictureShift: Int64 = 0
     private var askedForOtherInit = false
     private var qualityInStream: Int?
     /// A recorded stream lost a segment at a quality it was held at, so the change may end the stream.
@@ -427,12 +429,13 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     private func carriesOn(with section: HLSInitSection, bytes: Data, firstSegment: Data) -> Bool {
         guard startLock.withLock({ _followsPictures }), let openedProfile,
               let next = FragmentedInitProfile(bytes), openedProfile.carriesOn(into: next),
-              let start = openedProfile.pictureStart(ofSegment: firstSegment) else {
+              let start = next.pictureStart(ofSegment: firstSegment) else {
             qualitiesShareStream = false
             return false
         }
         qualitiesShareStream = true
         streamInitSection = (section, bytes)
+        pictureShift = openedProfile.pictureShift(for: next)
         startLock.withLock { _pictures.announce(next.picture, from: start) }
         EngineLog.emit("[HLSIngest] the other quality (\(next.picture.width)x\(next.picture.height)) goes on in the same stream",
                        category: .engine)
@@ -1383,7 +1386,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                         return .closed
                     }
                     let stripsTags = startLock.withLock { _packedAudioCodec?.needsTagsStripped ?? false }
-                    let payload = stripsTags ? PackedAudioID3.strippingLeadingTags(from: head) : head
+                    let payload = stripsTags ? PackedAudioID3.strippingLeadingTags(from: head)
+                        : pictureShift == 0 ? head : openedProfile?.moved(head, by: pictureShift) ?? head
                     // An fMP4 segment ends a read, so a demuxer can tell where the next one starts.
                     guard fifo.write(payload, endsSegment: streamInitSection != nil) else { // closed underneath us
                         group.cancelAll()
