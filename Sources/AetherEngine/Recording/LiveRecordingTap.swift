@@ -60,10 +60,10 @@ final class LiveRecordingTap: @unchecked Sendable {
     }
 
     /// Read loop. Never blocks on the disk.
-    func tap(_ packet: UnsafeMutablePointer<AVPacket>) {
+    func tap(_ packet: UnsafeMutablePointer<AVPacket>, sourceStreamIndex: Int32? = nil) {
         guard let data = packet.pointee.data, packet.pointee.size > 0 else { return }
         let bytes = UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size))
-        let index = packet.pointee.stream_index
+        let index = sourceStreamIndex ?? packet.pointee.stream_index
         let pts = packet.pointee.pts, dts = packet.pointee.dts, duration = packet.pointee.duration
         let key = (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
         lock.lock()

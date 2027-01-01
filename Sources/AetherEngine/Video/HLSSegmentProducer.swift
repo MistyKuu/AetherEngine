@@ -4369,7 +4369,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 }
                 logDamagedLivePacket(ready.packet, origin: ready.origin, action: .forwarded)
                 logVideoPacketProgress(ready.sample)
-                tapForRecording(ready.packet)
+                tapForRecording(ready.packet, origin: ready.origin)
                 recordPlayedMedia(ready.packet, origin: ready.origin)
                 return (ready.packet, ready.origin, ready.sample)
             }
@@ -4488,7 +4488,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // The recording sees the same unique source packets as playback.
             logDamagedLivePacket(read.packet, origin: read.origin, action: .forwarded)
             logVideoPacketProgress(sample)
-            tapForRecording(read.packet)
+            tapForRecording(read.packet, origin: read.origin)
             recordPlayedMedia(read.packet, origin: read.origin)
             return (read.packet, read.origin, sample)
         }
@@ -7567,19 +7567,8 @@ extension HLSSegmentProducer: LiveRecordingHost {
         let audioSource = sideAudioDemuxer ?? demuxer
         let audioIndex = audioSource.audioStreamIndex
         if audioIndex >= 0, let stream = audioSource.stream(at: audioIndex) {
-            // A side demuxer numbers its streams independently, so it can hand back the same index
-            // the main demuxer already used for video. The writer maps packets by source index, so
-            // a collision would route audio into the video stream. Refuse instead.
-            if audioIndex == videoIndex, sideAudioDemuxer != nil {
-                EngineLog.emit(
-                    "[HLSSegmentProducer] recording refused: the side audio demuxer reuses source "
-                    + "stream index \(audioIndex), which the video stream already holds",
-                    category: .session
-                )
-                return []
-            }
             out.append(RecordingStreamDescriptor(
-                sourceStreamIndex: audioIndex,
+                sourceStreamIndex: Self.recordingIndex(audioIndex, origin: sideAudioDemuxer == nil ? .main : .side),
                 timeBaseNum: stream.pointee.time_base.num,
                 timeBaseDen: stream.pointee.time_base.den,
                 codecParameters: stream.pointee.codecpar,
@@ -7593,7 +7582,16 @@ extension HLSSegmentProducer: LiveRecordingHost {
     }
 
     /// Pump thread. Non-blocking by the sink's contract.
-    nonisolated func tapForRecording(_ packet: UnsafeMutablePointer<AVPacket>) {
-        recordingTap.tap(packet)
+    nonisolated func tapForRecording(_ packet: UnsafeMutablePointer<AVPacket>, origin: PacketOrigin) {
+        recordingTap.tap(packet, sourceStreamIndex: Self.recordingIndex(packet.pointee.stream_index, origin: origin))
     }
+
+    /// The index a packet has in a recording. A side demuxer numbers its streams on its own, so the sound of a
+    /// separate list usually comes with the index the picture already holds. Lifted out of the way here, or the
+    /// writer would take the sound for picture.
+    nonisolated static func recordingIndex(_ streamIndex: Int32, origin: PacketOrigin) -> Int32 {
+        origin == .side ? sideRecordingIndexBase + streamIndex : streamIndex
+    }
+
+    private static let sideRecordingIndexBase: Int32 = 1 << 16
 }

@@ -45,7 +45,7 @@ struct LiveRecordingTapTests {
         // The merged read is what carries side-audio packets. Tapping anywhere else would record a
         // packed-AAC live channel without audio.
         #expect(source.contains("readNextSourcePacketMergedTapped"))
-        let taps = source.components(separatedBy: "tapForRecording(read.packet)").count - 1
+        let taps = source.components(separatedBy: "tapForRecording(read.packet, origin: read.origin)").count - 1
         #expect(taps == 1, "expected exactly one loopback tap, found \(taps)")
     }
 }

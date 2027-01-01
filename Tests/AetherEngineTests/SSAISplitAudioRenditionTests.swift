@@ -1,5 +1,8 @@
 import Foundation
 import Testing
+import AetherLibavcodec
+import AetherLibavformat
+import AetherLibavutil
 @testable import AetherEngine
 
 /// Pluto TV: the variant's programme segments carry audio of their own, its stitched ad segments
@@ -108,6 +111,79 @@ struct SSAISplitAudioRenditionTests {
                 "the ad is cut (programme \(programmeOnly.segments), with ad \(withAd.segments))")
         #expect(withAd.lastSoundSeconds > programmeOnly.lastSoundSeconds + 3,
                 "sound continues through the ad (programme \(programmeOnly.lastSoundSeconds)s, with ad \(withAd.lastSoundSeconds)s)")
+    }
+
+    // MARK: - Recording
+
+    private struct Written {
+        var video: [Double] = []
+        var audio: [Double] = []
+    }
+
+    private func written(_ url: URL) throws -> Written {
+        let file = Demuxer()
+        try file.open(reader: Reader(try Data(contentsOf: url)), formatHint: "mpegts")
+        var found = Written()
+        while let packet = try file.readPacket() {
+            let index = packet.pointee.stream_index
+            let base = try #require(file.stream(at: index)).pointee.time_base
+            let at = Double(packet.pointee.pts) * Double(base.num) / Double(base.den)
+            if index == file.videoStreamIndex { found.video.append(at) }
+            if index == file.audioStreamIndex { found.audio.append(at) }
+            var used: UnsafeMutablePointer<AVPacket>? = packet
+            trackedPacketFree(&used)
+        }
+        return found
+    }
+
+    @Test("picture and sound of two lists that both number their stream 0 land in one file")
+    func recordsBothLists() async throws {
+        let demuxer = Demuxer()
+        try demuxer.open(reader: Reader(Self.adVideo), formatHint: "mpegts")
+        let side = Demuxer()
+        try side.open(reader: Reader(Self.adAudio), formatHint: "mpegts", isLive: true)
+        #expect(demuxer.videoStreamIndex == side.audioStreamIndex, "the case: both lists use the same index")
+        let video = try #require(demuxer.stream(at: demuxer.videoStreamIndex))
+        let sound = try #require(side.stream(at: side.audioStreamIndex))
+        let cache = SegmentCache(forwardWindow: 64, backwardWindow: 64)
+        let producer = HLSSegmentProducer(
+            demuxer: demuxer, videoStreamIndex: demuxer.videoStreamIndex,
+            video: .init(codecpar: UnsafePointer(video.pointee.codecpar),
+                         timeBase: video.pointee.time_base, codecTagOverride: "avc1"),
+            audio: HLSSegmentProducer.AudioConfig(
+                codecpar: UnsafePointer(sound.pointee.codecpar),
+                timeBase: sound.pointee.time_base, sourceStreamIndex: side.audioStreamIndex,
+                inputTimeBase: sound.pointee.time_base, sourceTimeBase: sound.pointee.time_base,
+                bridge: nil, stripAacAdts: true),
+            sideAudioDemuxer: side, cache: cache, baseIndex: 0,
+            targetSegmentDurationSeconds: 1, videoFallbackDurationPts: 45_000,
+            desiredFirstVideoTfdtPts: 0, segmentBoundaries: [], isLive: true, bufferAheadSegments: 64)
+        let descriptors = producer.makeRecordingDescriptors()
+        #expect(descriptors.count == 2)
+        #expect(Set(descriptors.map(\.sourceStreamIndex)).count == 2)
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("both-\(UUID().uuidString).ts")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try producer.recordingTap.install({
+            try LiveRecordingWriter(url: url, streams: descriptors, ceilingBytes: 1 << 24, onFailure: { _ in })
+        }, replayFromSourceSeconds: nil)
+        let outcome = Outcome()
+        producer.onPumpFinished = { outcome.finish($0) }
+        producer.onLiveTimelineRebase = { _, _ in }
+        producer.onLiveSegmentFinalized = { _, _, _, _ in }
+        producer.start()
+        defer {
+            producer.stop()
+            if outcome.reason != nil { cache.close() }
+        }
+        try await waitFor { outcome.reason != nil }
+        writer.finish(reason: .stoppedByHost)
+
+        let file = try written(url)
+        #expect(file.video.count >= 95, "4 s at 25 fps, got \(file.video.count)")
+        #expect(file.audio.count >= 180, "4 s of AAC at 48 kHz, got \(file.audio.count)")
+        let firstPicture = try #require(file.video.min()), firstSound = try #require(file.audio.min())
+        #expect(abs(firstPicture - firstSound) < 0.2, "picture and sound keep their common clock")
     }
 
     // MARK: - Clock runs
