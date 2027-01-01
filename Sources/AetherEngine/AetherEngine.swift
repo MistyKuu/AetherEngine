@@ -7647,6 +7647,17 @@ public final class AetherEngine: ObservableObject {
         // #176: DV Profile 5 is exempt inside the policy; the raw-hvcC probe misjudges the dvh1 route, and
         // libavcodec, which this gate falls back to, shows IPT-PQ-c2 with a green/purple cast.
         if !useSoftwarePath, probeOpened,
+           let codecpar = probe.stream(at: probe.videoStreamIndex)?.pointee.codecpar,
+           VideoRoutingPolicy.liveH264NeedsSoftware(
+               codecID: detectedCodecID, isLive: options.isLive, profile: codecpar.pointee.profile,
+               pixelFormat: codecpar.pointee.format) {
+            useSoftwarePath = true
+            EngineLog.emit(
+                "[AetherEngine] live H.264 profile=\(codecpar.pointee.profile) is 4:2:2 or 4:4:4; routing to the software path",
+                category: .engine
+            )
+        }
+        if !useSoftwarePath, probeOpened,
            VideoRoutingPolicy.consultsUndecodableFormatGate(codecID: detectedCodecID, isLive: options.isLive),
            let vStream = probe.stream(at: probe.videoStreamIndex),
            let codecpar = vStream.pointee.codecpar {

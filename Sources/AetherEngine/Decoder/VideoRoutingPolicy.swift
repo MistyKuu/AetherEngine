@@ -297,6 +297,12 @@ enum VideoRoutingPolicy {
         !isLive || codecID == AV_CODEC_ID_AV1
     }
 
+    /// A live H.264 channel in 4:2:2 or 4:4:4. AVPlayer plays its sound and never shows a picture, whatever the
+    /// capability probe says, so it goes to the software path on every platform.
+    static func liveH264NeedsSoftware(codecID: AVCodecID, isLive: Bool, profile: Int32, pixelFormat: Int32) -> Bool {
+        isLive && codecID == AV_CODEC_ID_H264 && h264ChromaIsNot420(profile: profile, pixelFormat: pixelFormat)
+    }
+
     /// AE#1144: hardware AV1 is used where the device has it, except on tvOS unless a host lifted the
     /// hold for a measurement (`AetherEngine.usesHardwareAV1OnTVOS`). Pure so the matrix is testable on
     /// a Mac, which never compiles the tvOS branch of `VTCapabilityProbe.av1HardwareUsable`.

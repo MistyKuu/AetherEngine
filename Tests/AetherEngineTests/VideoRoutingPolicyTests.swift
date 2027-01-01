@@ -303,6 +303,13 @@ struct VideoRoutingPolicyTests {
     @Test("live consults the format gate for AV1 only; VOD consults it for every codec")
     func liveConsultsFormatGateForAV1Only() {
         #expect(VideoRoutingPolicy.consultsUndecodableFormatGate(codecID: AV_CODEC_ID_AV1, isLive: true))
+        let needs = { (codec: AVCodecID, live: Bool, format: AVPixelFormat) in
+            VideoRoutingPolicy.liveH264NeedsSoftware(codecID: codec, isLive: live, profile: 122, pixelFormat: format.rawValue)
+        }
+        #expect(needs(AV_CODEC_ID_H264, true, AV_PIX_FMT_YUV422P))
+        #expect(!needs(AV_CODEC_ID_H264, true, AV_PIX_FMT_YUV420P), "High 4:2:2 can carry 4:2:0")
+        #expect(!needs(AV_CODEC_ID_H264, false, AV_PIX_FMT_YUV422P))
+        #expect(!needs(AV_CODEC_ID_HEVC, true, AV_PIX_FMT_YUV422P))
         #expect(!VideoRoutingPolicy.consultsUndecodableFormatGate(codecID: AV_CODEC_ID_H264, isLive: true))
         #expect(!VideoRoutingPolicy.consultsUndecodableFormatGate(codecID: AV_CODEC_ID_HEVC, isLive: true))
         for codec in [AV_CODEC_ID_AV1, AV_CODEC_ID_H264, AV_CODEC_ID_HEVC] {
