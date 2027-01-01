@@ -715,6 +715,9 @@ public final class AetherEngine: ObservableObject {
     // internal(set): syncPublishedAudioStateFromNativeSession replaces the probe-derived list with side-demuxer
     // tracks for demuxed-audio live sources after load completes.
     @Published public internal(set) var audioTracks: [TrackInfo] = []
+    /// The qualities of a live HLS master the engine reads itself. Empty for every other source, also where
+    /// AVPlayer picks the quality. The engine goes between them as the line allows, `limitLiveQuality` sets the best.
+    @Published public internal(set) var liveQualities: [LiveQuality] = []
     // internal(set): the disc title-switch reload republishes the new title's tracks from AetherEngine+Loading.
     @Published public internal(set) var subtitleTracks: [TrackInfo] = []
     /// Container metadata (tags + cover). Populated from the probe demuxer before backend dispatch; nil while idle.
@@ -9667,6 +9670,7 @@ public final class AetherEngine: ObservableObject {
         duration = 0
         metadata = nil
         audioTracks = []
+        if !liveQualities.isEmpty { liveQualities = [] }
         subtitleTracks = []
         teardownLiveSubtitleRenditions()   // AE#359
         externalSubtitleRegistry = [:]

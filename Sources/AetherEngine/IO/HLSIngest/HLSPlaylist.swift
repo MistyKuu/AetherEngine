@@ -9,6 +9,7 @@ struct HLSVariant: Equatable {
     let subtitleGroupID: String?
     var codecs: String?
     var resolution: String?
+    var frameRate: Double?
 
     private static let pictureCodecs = ["avc1", "avc3", "hvc1", "hev1", "dvh1", "dvhe", "av01", "vp09"]
 
@@ -28,6 +29,12 @@ struct HLSVariant: Equatable {
     }
 
     var hasPicture: Bool { resolution != nil || pictureCodec != nil }
+
+    var size: (width: Int, height: Int)? {
+        let parts = resolution?.lowercased().split(separator: "x").compactMap { Int($0) } ?? []
+        guard parts.count == 2, parts[0] > 0, parts[1] > 0 else { return nil }
+        return (parts[0], parts[1])
+    }
 }
 
 /// EXT-X-MEDIA:TYPE=AUDIO with a URI. Companion reader ingests chosen rendition for demuxed-audio variants (ARD-style).
@@ -209,6 +216,7 @@ enum HLSPlaylistParser {
         var pendingSubtitleGroup: String?
         var pendingCodecs: String?
         var pendingResolution: String?
+        var pendingFrameRate: Double?
         for line in lines {
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
                 pendingBandwidth = attribute("BANDWIDTH", in: line).flatMap(Int.init) ?? 0
@@ -216,6 +224,7 @@ enum HLSPlaylistParser {
                 pendingSubtitleGroup = attribute("SUBTITLES", in: line)
                 pendingCodecs = attribute("CODECS", in: line)
                 pendingResolution = attribute("RESOLUTION", in: line)
+                pendingFrameRate = attribute("FRAME-RATE", in: line).flatMap(Double.init)
             } else if line.hasPrefix("#EXT-X-MEDIA:") {
                 if attribute("TYPE", in: line) == "AUDIO",
                    let uri = attribute("URI", in: line),
@@ -244,7 +253,8 @@ enum HLSPlaylistParser {
                 variants.append(HLSVariant(bandwidth: bw, uri: line,
                                            audioGroupID: pendingAudioGroup,
                                            subtitleGroupID: pendingSubtitleGroup,
-                                           codecs: pendingCodecs, resolution: pendingResolution))
+                                           codecs: pendingCodecs, resolution: pendingResolution,
+                                           frameRate: pendingFrameRate))
                 pendingBandwidth = nil
                 pendingAudioGroup = nil
                 pendingSubtitleGroup = nil

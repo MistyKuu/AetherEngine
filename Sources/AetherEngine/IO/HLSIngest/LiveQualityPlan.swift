@@ -1,5 +1,17 @@
 import Foundation
 
+/// One quality of a live master the engine reads itself. `id` names it to `AetherEngine.limitLiveQuality`.
+public struct LiveQuality: Equatable, Sendable, Identifiable {
+    public let id: Int
+    public let width: Int
+    public let height: Int
+    /// Peak bandwidth in bits a second, as the master states it.
+    public let bandwidth: Int
+    /// Four characters such as `avc1`, empty when the master does not say.
+    public let codec: String
+    public let frameRate: Double
+}
+
 /// Which quality of a live master the ingest reads, decided from how fast its segments arrive.
 ///
 /// A segment that takes longer than it plays eats into what the session holds. The debt is what was lost that
@@ -19,6 +31,8 @@ struct LiveQualityPlan: Equatable, Sendable {
     /// Peak bandwidths, lowest first.
     let bandwidths: [Int]
     private(set) var current: Int
+    /// The best quality it may read, the highest until a host asks for less.
+    private(set) var ceiling: Int
     private var debt = 0.0
     private var playedHere = 0.0
     private var fastInARow = 0
@@ -28,6 +42,25 @@ struct LiveQualityPlan: Equatable, Sendable {
     init(bandwidths: [Int], current: Int) {
         self.bandwidths = bandwidths
         self.current = min(max(0, current), max(0, bandwidths.count - 1))
+        ceiling = max(0, bandwidths.count - 1)
+    }
+
+    /// Reads `index` from the next segment on and nothing above it, all of them with nil. Going lower when the line
+    /// does not carry it stays allowed.
+    mutating func limit(to index: Int?) {
+        let wanted = min(max(0, index ?? bandwidths.count - 1), max(0, bandwidths.count - 1))
+        guard wanted != ceiling else { return }
+        ceiling = wanted
+        move(to: wanted)
+        climbedHere = false
+    }
+
+    /// Back to a quality that was left, when the change could not be made. A limit asked for meanwhile counts again
+    /// the next time it is passed in.
+    mutating func stay(at index: Int) {
+        ceiling = max(0, bandwidths.count - 1)
+        move(to: index)
+        climbedHere = false
     }
 
     /// The highest quality at or below a remembered bandwidth, the lowest when all are above it.
@@ -58,7 +91,7 @@ struct LiveQualityPlan: Equatable, Sendable {
             goDown(to: bandwidths[..<current].lastIndex { Double($0) <= speed * Self.safeShare } ?? 0)
             return true
         }
-        guard seamless, together == 1, current + 1 < bandwidths.count else { return false }
+        guard seamless, together == 1, current < ceiling else { return false }
         fastInARow = speed >= Double(bandwidths[current + 1]) * Self.climbMargin ? fastInARow + 1 : 0
         guard fastInARow >= Self.climbSamples, playedHere >= climbAfter else { return false }
         move(to: current + 1)
@@ -89,6 +122,8 @@ struct LiveQualityPlan: Equatable, Sendable {
 /// The qualities of one master with their addresses, for the ingest task alone.
 struct LiveQualityLadder {
     let addresses: [URL]
+    /// The qualities with a stated size. Their `id` is the place in `addresses`.
+    let offered: [LiveQuality]
     var plan: LiveQualityPlan
 
     var address: URL { addresses[plan.current] }
@@ -100,12 +135,18 @@ struct LiveQualityLadder {
                 && $0.soundCodec == best.soundCodec
                 && $0.hasPicture == best.hasPicture }
             .compactMap { variant in
-                HLSPlaylistParser.resolve(uri: variant.uri, against: master).map { (variant.bandwidth, $0) }
+                HLSPlaylistParser.resolve(uri: variant.uri, against: master).map { (variant, $0) }
             }
-            .sorted { $0.0 < $1.0 }
+            .sorted { $0.0.bandwidth < $1.0.bandwidth }
         guard rungs.count > 1 else { return nil }
         addresses = rungs.map(\.1)
-        let bandwidths = rungs.map(\.0)
+        offered = rungs.enumerated().compactMap { index, rung in
+            rung.0.size.map {
+                LiveQuality(id: index, width: $0.width, height: $0.height, bandwidth: rung.0.bandwidth,
+                            codec: rung.0.pictureCodec ?? "", frameRate: rung.0.frameRate ?? 0)
+            }
+        }
+        let bandwidths = rungs.map(\.0.bandwidth)
         plan = LiveQualityPlan(bandwidths: bandwidths,
                                current: LiveQualityPlan.start(among: bandwidths, remembered: remembered))
     }

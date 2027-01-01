@@ -539,6 +539,7 @@ struct HLSLiveIngestRefusalTests {
         let origin = try fragmentedQualities(slowFrom: 5, otherInit: FragmentedInitProfileTests.otherPicture())
         defer { origin.stop() }
         let reader = HLSLiveIngestReader(playlistURL: origin.url("/master.m3u8"))
+        reader.followPictures()
         defer { reader.close() }
         let opening = FragmentedMP4LiveFixture.initSection(.video)
         let bytes = (1..<10).reduce(opening.count) { $0 + Self.fragment($1, lower: false).count }
@@ -567,9 +568,29 @@ struct HLSLiveIngestRefusalTests {
         let origin = try fragmentedQualities(slowFrom: 5, otherInit: other)
         defer { origin.stop() }
         let reader = HLSLiveIngestReader(playlistURL: origin.url("/master.m3u8"))
+        reader.followPictures()
         defer { reader.close() }
         _ = try await drain(reader, expectedBytes: .max)
         #expect(reader.endedAtCarriageSeam)
         #expect(reader.terminalError == nil)
+    }
+
+    @Test("while a recording runs, a quality that needs a stream of its own is not taken and no segment is lost")
+    func recordingStaysWithItsStream() async throws {
+        let other = try FragmentedInitProfileTests.patched(FragmentedInitProfileTests.otherPicture(), after: "mdhd",
+                                                           offset: 12, with: [0, 0, 0x3E, 0x80])
+        let origin = try fragmentedQualities(slowFrom: 5, otherInit: other)
+        defer { origin.stop() }
+        let reader = HLSLiveIngestReader(playlistURL: origin.url("/master.m3u8"))
+        reader.followPictures()
+        reader.noteRecording(true)
+        defer { reader.close() }
+        let opening = FragmentedMP4LiveFixture.initSection(.video)
+        let bytes = (1..<10).reduce(opening.count) { $0 + Self.fragment($1, lower: false).count }
+        let got = try await drain(reader, expectedBytes: bytes)
+        #expect(!reader.endedAtCarriageSeam)
+        #expect((1..<4).contains { first in
+            (first..<14).reduce(opening) { $0 + Self.fragment($1, lower: false) }.starts(with: got)
+        })
     }
 }

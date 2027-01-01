@@ -3341,9 +3341,16 @@ extension AetherEngine {
         try checkLoadCurrent(generation)
     }
 
+    /// The best of `liveQualities` to read from the next segment on, by its `id`. Nil lifts the limit.
+    public func limitLiveQuality(to id: Int?) {
+        (customReader as? LiveIngestSourceInfo)?.limitQuality(to: id)
+    }
+
     /// Reconcile published audio state with what the session ACTUALLY plays. Probe diverges in two live shapes: (1) demuxed-audio side demuxer (probe sees no audio), (2) live TS with empty codecpar (av_find_best_stream skips it, engine's codecpar repair picks it). Without this a host calling selectAudioTrack for the already-live track triggers a pointless stall-prone reload.
     func syncPublishedAudioStateFromNativeSession() {
         guard let session = nativeVideoSession else { return }
+        let offered = (customReader as? LiveIngestSourceInfo)?.liveQualities ?? []
+        if offered != liveQualities { liveQualities = offered }
         // Demuxed-audio: publish the side demuxer's list so picker and active index share one stream numbering.
         let sideTracks = session.companionAudioTracks
         let active = session.activeAudioSourceStreamIndex

@@ -307,8 +307,15 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     private var openedProfile: FragmentedInitProfile?
     /// Whether the init sections of the qualities describe one stream. Nil until two of them were seen.
     private var qualitiesShareStream: Bool?
-    /// Guarded by `startLock`.
+    private var qualityInStream: Int?
+    /// A recorded stream lost a segment at a quality it was held at, so the change may end the stream.
+    private var lostWhileHeld = false
+    /// Guarded by `startLock`, like the ones below it.
     private var _pictures = LivePictureTimeline()
+    private var _liveQualities: [LiveQuality] = []
+    private var _qualityLimit: Int?
+    private var _followsPictures = false
+    private var _isRecorded = false
 
     /// Set when the ingest ended at a segment whose init section changed (or whose carriage did): the
     /// media sequence of that segment, where a fresh reader picks up. Guarded by `startLock`.
@@ -397,6 +404,19 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         startLock.withLock { _companionAudioReader }
     }
 
+    var liveQualities: [LiveQuality] { startLock.withLock { _liveQualities } }
+
+    func followPictures() { startLock.withLock { _followsPictures = true } }
+
+    func noteRecording(_ isRunning: Bool) { startLock.withLock { _isRecorded = isRunning } }
+
+    /// Going to another quality would end a stream that is being recorded.
+    private var isHeldForRecording: Bool {
+        qualitiesShareStream == false && !lostWhileHeld && startLock.withLock { _isRecorded }
+    }
+
+    func limitQuality(to id: Int?) { startLock.withLock { _qualityLimit = id } }
+
     func picture(atKeyframe dts: Int64, timescale: Int) -> LivePictureConfig? {
         startLock.withLock { _pictures.picture(atKeyframe: dts, timescale: timescale) }
     }
@@ -404,7 +424,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     /// A segment of another quality goes on in the stream the demuxer reads, when both init sections describe the
     /// same tracks. The new picture is announced for the producer, which writes a new init at that keyframe.
     private func carriesOn(with section: HLSInitSection, bytes: Data, firstSegment: Data) -> Bool {
-        guard let openedProfile, let next = FragmentedInitProfile(bytes), openedProfile.carriesOn(into: next),
+        guard startLock.withLock({ _followsPictures }), let openedProfile, let next = FragmentedInitProfile(bytes), openedProfile.carriesOn(into: next),
               let start = openedProfile.pictureStart(ofSegment: firstSegment) else {
             qualitiesShareStream = false
             return false
@@ -562,6 +582,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         if let store = startLock.withLock({ _headerStore }) { fresh.adoptSessionHeaderStore(store) }
         fresh.budgetSlotWaitSecondsForTesting = budgetSlotWaitSecondsForTesting
         fresh.setJoinCushion(joinCushionSeconds)
+        fresh.limitQuality(to: startLock.withLock { _qualityLimit })
+        fresh.noteRecording(startLock.withLock { _isRecorded })
         // AE#1090: a session behind the edge picks up where this reader stopped delivering. The bytes
         // still in the dead FIFO are lost either way, which is a few seconds at 1x pacing, against the
         // whole delay a live-edge rejoin would throw away.
@@ -865,6 +887,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     media = seeded // reuse playlist parsed during resolve to avoid a redundant fetch
                     pendingPlaylist = nil
                 } else {
+                    if !isHeldForRecording { qualities?.plan.limit(to: startLock.withLock { _qualityLimit }) }
                     if let address = qualities?.address, address != askedURL {
                         askedURL = address
                         mediaURL = address
@@ -879,6 +902,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                         EngineLog.emit("[HLSIngest] the other quality cannot be read (\(error)); staying", category: .engine)
                         LiveQualityMemory.shared.remember(nil, for: playlistURL)
                         qualities = nil
+                        startLock.withLock { _liveQualities = [] }
                         mediaURL = playedURL
                         continue
                     }
@@ -913,7 +937,10 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 // is the join: its first segment is where the stream really starts.
                 let isJoin = !sniffedFirstSegment
                 let fresh = tracker.newSegments(in: media)
-                if tracker.lastBatchSkippedSegments { noteLoss() }
+                if tracker.lastBatchSkippedSegments {
+                    noteLoss()
+                    if isHeldForRecording { lostWhileHeld = true }
+                }
                 if HLSPlaylistTracker.stallIsTerminal(
                     stallCount: tracker.stallCount, limit: transport.deadlines.stalledRefreshes,
                     refreshInterval: refreshInterval, segmentDurations: media.segments.map(\.duration),
@@ -1155,6 +1182,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             if let carried { initBytes[carried.section] = carried.bytes }
 
             var changedQuality = false
+            let batchQuality = qualities?.plan.current
             // The first segment of a join may already be on its way into the FIFO, so nothing ahead of its
             // end can be handed back.
             func canHandBack() -> Bool { nextToCommit > 0 || !canStreamJoinSegment0 }
@@ -1181,7 +1209,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                             index: nextToSpawn,
                             item: resolved[nextToSpawn],
                             together: together,
-                            allowance: measuresSpeed && canHandBack() ? qualities?.plan.allowance(
+                            allowance: measuresSpeed && canHandBack() && !isHeldForRecording ? qualities?.plan.allowance(
                                 media: resolved[nextToSpawn].segment.duration, together: together,
                                 seamless: isSeamless(resolved[nextToSpawn].segment)) : nil
                         )
@@ -1231,7 +1259,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     group.cancelAll()
                     return .tooSlow(index: nextToCommit)
                 }
-                if measuresSpeed, !changedQuality, let seconds = item.seconds, item.index >= 0 {
+                if measuresSpeed, !changedQuality, !isHeldForRecording, let seconds = item.seconds, item.index >= 0 {
                     let segment = resolved[item.index].segment
                     changedQuality = qualities?.plan.arrived(
                         bytes: item.bytes.count, seconds: seconds, media: segment.duration,
@@ -1266,6 +1294,13 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     if head.isEmpty { // 404: slid out of the provider window
                         noteLoss()
                         onDelivered(nextToCommit - 1)
+                        if isHeldForRecording {
+                            lostWhileHeld = true
+                            qualities?.plan.gaveUp()
+                            noteQuality("a segment was lost", staysInStream: false)
+                            group.cancelAll()
+                            return .tooSlow(index: nextToCommit)
+                        }
                         continue
                     }
                     let initToWrite: Data?
@@ -1301,6 +1336,14 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     } else if segment.initSection != streamInitSection?.section {
                         guard let section = segment.initSection, let current = streamInitSection,
                               initBytes[section] == current.bytes else {
+                            if isHeldForRecording, let quality = qualityInStream, quality != batchQuality {
+                                EngineLog.emit("[HLSIngest] the other quality needs a stream of its own; "
+                                               + "staying while a recording runs", category: .engine)
+                                qualities?.plan.stay(at: quality)
+                                LiveQualityMemory.shared.remember(nil, for: playlistURL)
+                                group.cancelAll()
+                                return .tooSlow(index: nextToCommit - 1)
+                            }
                             if let section = segment.initSection, let failure = initFailures.withLock({ $0[section] }) {
                                 EngineLog.emit("[HLSIngest] init section \(section.uri) failed (\(failure)); "
                                                + "ending the stream at its segment for a fresh reader to retry",
@@ -1327,6 +1370,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                         group.cancelAll()
                         return .closed
                     }
+                    qualityInStream = batchQuality
                     onDelivered(nextToCommit - 1)
                 }
                 if changedQuality, canHandBack(), nextToCommit < resolved.count {
@@ -1694,6 +1738,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             }
             qualities = LiveQualityLadder(master: finalURL, variants: master.variants, like: best,
                                           remembered: LiveQualityMemory.shared.bandwidth(for: playlistURL))
+            let offered = qualities?.offered ?? []
+            startLock.withLock { _liveQualities = offered.count > 1 ? offered : [] }
             let url = qualities?.address ?? top
             // Demuxed-audio variant: companion reader ingests the rendition playlist for the side demuxer (ARD-style channels). Installed before this function returns so the ordering guarantee holds.
             if allowsCompanionAudio, let group = best.audioGroupID, master.demuxedAudioGroupIDs.contains(group) {

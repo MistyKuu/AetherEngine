@@ -913,7 +913,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// restart at an announced discontinuity. Set by the session before `start()`.
     var sourceAnnouncesDiscontinuities = false
     /// The HLS ingest behind this producer, nil for every other source. Set by the session before `start()`.
-    weak var liveIngest: LiveIngestSourceInfo?
+    weak var liveIngest: LiveIngestSourceInfo? {
+        didSet { liveIngest?.followPictures() }
+    }
     /// Where the newest packet of each stream starts in the source (`AVPacket.pos`).
     private var videoSourceByte: Int64 = -1
     private var audioSourceByte: Int64 = -1
@@ -3434,7 +3436,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // parameter-set change is still the same program, so it keeps them (isAdCreative false).
             doviConfig: dropsProgramSignaling ? .keep : videoConfig.doviConfig,
             colorOverride: dropsProgramSignaling ? nil : videoConfig.colorOverride,
-            extradataOverride: dropsProgramSignaling || rebuildsHEVC ? nil : videoConfig.extradataOverride,
+            extradataOverride: dropsProgramSignaling || rebuildsHEVC || reconstructedVideoConfig?.extradata.first == 1
+                ? nil : videoConfig.extradataOverride,
             convertsAnnexBSamples: dropsProgramSignaling ? false : videoConfig.convertsAnnexBSamples,
             nalFramingLatch: dropsProgramSignaling ? nil : videoConfig.nalFramingLatch,
             stereo: dropsProgramSignaling ? nil : videoConfig.stereo,
@@ -7614,6 +7617,7 @@ extension HLSSegmentProducer: LiveRecordingHost {
 
     func setRecordingSink(_ sink: LiveRecordingSink?) {
         recordingTap.setSink(sink)
+        liveIngest?.noteRecording(sink != nil)
     }
 
     /// Pump thread. Non-blocking by the sink's contract.

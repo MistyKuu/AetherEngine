@@ -145,4 +145,57 @@ struct LiveQualityPlanTests {
         #expect(ladder.address.lastPathComponent == "hi.m3u8")
         #expect(LiveQualityLadder(master: master, variants: [best], like: best, remembered: nil) == nil)
     }
+
+    @Test("a limit is read at once and never climbed above, and going lower stays allowed")
+    func limit() {
+        var plan = LiveQualityPlan(bandwidths: [800_000, 2_000_000, 5_000_000], current: 2)
+        func climbs(segments: Int) -> Bool {
+            (0..<segments).contains { _ in
+                plan.arrived(bytes: bytes(50_000_000, 1), seconds: 1, media: 4, together: 1, seamless: true)
+            }
+        }
+        plan.limit(to: 1)
+        #expect(plan.current == 1)
+        #expect(!climbs(segments: 20))
+        plan.gaveUp()
+        plan.limit(to: 1)
+        #expect(plan.current == 0, "asked again, the same limit changes nothing")
+        let back = climbs(segments: 20)
+        #expect(back && plan.current == 1)
+        plan.limit(to: nil)
+        #expect(plan.current == 2)
+        plan.limit(to: 9)
+        #expect(plan.current == 2)
+        plan.limit(to: -1)
+        #expect(plan.current == 0)
+        plan.stay(at: 2)
+        #expect(plan.current == 2)
+        plan.limit(to: 0)
+        #expect(plan.current == 0, "the limit that could not be followed counts again")
+    }
+
+    @Test("the qualities are offered with their size, and not where the master states none")
+    func offered() throws {
+        let master = try #require(URL(string: "http://h/m.m3u8"))
+        let text = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,FRAME-RATE=50.000,CODECS="avc1.64002a,mp4a.40.2"
+        hi.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.42c01f,mp4a.40.2"
+        lo.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=100000,CODECS="avc1.42c01f,mp4a.40.2"
+        unnamed.m3u8
+        """
+        guard case .master(let parsed) = try HLSPlaylistParser.parse(text) else {
+            Issue.record("not a master")
+            return
+        }
+        let variants = parsed.variants
+        let ladder = try #require(LiveQualityLadder(master: master, variants: variants, like: variants[0], remembered: nil))
+        #expect(ladder.offered == [
+            LiveQuality(id: 1, width: 640, height: 360, bandwidth: 800_000, codec: "avc1", frameRate: 0),
+            LiveQuality(id: 2, width: 1920, height: 1080, bandwidth: 5_000_000, codec: "avc1", frameRate: 50),
+        ])
+        #expect(ladder.addresses[1].lastPathComponent == "lo.m3u8")
+    }
 }

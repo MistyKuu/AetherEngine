@@ -113,6 +113,18 @@ protocol LiveIngestSourceInfo: AnyObject, Sendable {
     /// The sound lists of the picked variant's group, nil when its sound is muxed in.
     var soundLists: LiveSoundLists? { get }
 
+    /// The qualities the reader can go between, empty with one or when the master states no sizes.
+    var liveQualities: [LiveQuality] { get }
+
+    /// The best quality to read from the next segment on, by its `id`. Nil is the best there is.
+    func limitQuality(to id: Int?)
+
+    /// The consumer asks for `picture(atKeyframe:timescale:)`, so another init section need not end the stream.
+    func followPictures()
+
+    /// While a recording runs, a change that would end the stream waits until a segment is lost anyway.
+    func noteRecording(_ isRunning: Bool)
+
     /// The picture from the keyframe at `dts` on, when the reader went to another quality inside the stream. Nil while
     /// it is the one the stream opened with.
     func picture(atKeyframe dts: Int64, timescale: Int) -> LivePictureConfig?
