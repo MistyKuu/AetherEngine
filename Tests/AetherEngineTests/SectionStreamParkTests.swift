@@ -70,6 +70,20 @@ struct SectionStreamParkTests {
         #expect(opened.reader.highWaterMark < 1_000_000)
     }
 
+    @Test("an S302M track costs the analysis nothing, and its channels come from its first packet")
+    func professionalSound() throws {
+        let ts = SyntheticTS.broadcast(accessUnits: 3000, audio: .s302m)
+        let opened = try open(ts)
+        defer { opened.demuxer.close() }
+        #expect(opened.reader.highWaterMark < 1_000_000)
+        #expect(opened.demuxer.unresolvableAudioStreams.isEmpty)
+        let sound = try #require(opened.demuxer.stream(at: 1)?.pointee.codecpar)
+        #expect(sound.pointee.codec_type == AVMEDIA_TYPE_AUDIO)
+        #expect(sound.pointee.codec_id == AV_CODEC_ID_S302M)
+        #expect(sound.pointee.ch_layout.nb_channels == 4)
+        #expect(sound.pointee.sample_rate == 48_000)
+    }
+
     private func expectQuickOpen(_ extra: SyntheticTS.ExtraStream, streamTypeAfter: AVMediaType) throws {
         let ts = SyntheticTS.broadcast(accessUnits: 3000, extra: extra)
         #expect(ts.count > 4_000_000)

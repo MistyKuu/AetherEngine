@@ -117,6 +117,23 @@ enum S302MAudio {
         return avcodec_send_packet(context, unpacked)
     }
 
+    /// Without a decoder for S302M the stream analysis waits for its rate and channels until its budget ends, on
+    /// a live source at the speed of the line. So the track gets a rate and a layout for as long as it runs. Its
+    /// type cannot carry that, as with AC-4: `mpegts.c` sets it again with every table of a `BSSD` track.
+    static func assume(_ codecpar: UnsafeMutablePointer<AVCodecParameters>) -> Bool {
+        guard codecpar.pointee.codec_id == AV_CODEC_ID_S302M, codecpar.pointee.codec_type == AVMEDIA_TYPE_AUDIO,
+              codecpar.pointee.ch_layout.nb_channels == 0 else { return false }
+        codecpar.pointee.sample_rate = sampleRate
+        av_channel_layout_default(&codecpar.pointee.ch_layout, 2)
+        return true
+    }
+
+    static func forget(_ codecpar: UnsafeMutablePointer<AVCodecParameters>) {
+        guard codecpar.pointee.codec_id == AV_CODEC_ID_S302M else { return }
+        codecpar.pointee.sample_rate = 0
+        av_channel_layout_uninit(&codecpar.pointee.ch_layout)
+    }
+
     /// What the container does not say and the first packet does.
     static func describe(_ codecpar: UnsafeMutablePointer<AVCodecParameters>, from packet: UnsafePointer<AVPacket>) -> Bool {
         let bytes = UnsafeBufferPointer(start: packet.pointee.data, count: max(0, Int(packet.pointee.size)))

@@ -220,7 +220,7 @@ enum SyntheticTS {
     static let dataPID: UInt16 = 0x0103
 
     /// What the PMT declares on the audio PID.
-    enum AudioShape { case none, ac4 }
+    enum AudioShape { case none, ac4, s302m }
 
     /// What the PMT declares on the subtitle PID. `.pgs` is a Blu-ray PGS track that never carries a
     /// packet, the shape of a sparse track whose first cue lies past the probe.
@@ -339,10 +339,14 @@ enum SyntheticTS {
             for sound in sounds { out.append(soundPackets(sound, accessUnit: i, cc: &cc)) }
             guard audio != .none else { continue }
             out.append(pes(pid: audioPID, streamID: 0xBD,
-                           payload: Data(repeating: 0xA4, count: 160), pts: pts, cc: &cc))
+                           payload: audio == .s302m ? s302mPacket : Data(repeating: 0xA4, count: 160), pts: pts, cc: &cc,
+                           bounded: audio == .s302m))
         }
         return out
     }
+
+    /// Four channels of 24 bits, as one S302M packet.
+    private static let s302mPacket = Data(S302MAudioTests.bytes(S302MAudioTests.fourChannels))
 
     // MARK: - Sections
 
@@ -371,11 +375,11 @@ enum SyntheticTS {
         switch audio {
         case .none:
             break
-        case .ac4:
+        case .ac4, .s302m:
             body.append(contentsOf: [0x06, UInt8(0xE0 | (audioPID >> 8)), UInt8(audioPID & 0xFF),
                                      0xF0, 0x06,
                                      0x05, 0x04])                 // registration_descriptor
-            body.append(contentsOf: Array("AC-4".utf8))
+            body.append(contentsOf: Array((audio == .ac4 ? "AC-4" : "BSSD").utf8))
         }
         if subtitle == .pgs {
             body.append(contentsOf: [0x90, UInt8(0xE0 | (subtitlePID >> 8)), UInt8(subtitlePID & 0xFF),

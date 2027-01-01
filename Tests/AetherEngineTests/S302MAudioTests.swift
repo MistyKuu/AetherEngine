@@ -6,7 +6,7 @@ import AetherLibavutil
 /// The packets and the samples both come from FFmpeg's own encoder and decoder.
 @Suite("S302M sound")
 struct S302MAudioTests {
-    private static func bytes(_ hex: String) -> [UInt8] {
+    static func bytes(_ hex: String) -> [UInt8] {
         stride(from: 0, to: hex.count, by: 2).map { place in
             let start = hex.index(hex.startIndex, offsetBy: place)
             return UInt8(hex[start..<hex.index(start, offsetBy: 2)], radix: 16)!

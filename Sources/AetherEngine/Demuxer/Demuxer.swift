@@ -1912,7 +1912,8 @@ public final class Demuxer: @unchecked Sendable {
                   Self.audioCannotResolve(codecID: codecpar.pointee.codec_id,
                                           codecType: codecpar.pointee.codec_type,
                                           sampleRate: codecpar.pointee.sample_rate,
-                                          channels: codecpar.pointee.ch_layout.nb_channels)
+                                          channels: codecpar.pointee.ch_layout.nb_channels),
+                  codecpar.pointee.codec_id != AV_CODEC_ID_S302M || !Self.isMPEGTS(ctx)
             else { continue }
             if codecpar.pointee.codec_id != AV_CODEC_ID_S302M {
                 found.append(UnresolvableAudioStream(
