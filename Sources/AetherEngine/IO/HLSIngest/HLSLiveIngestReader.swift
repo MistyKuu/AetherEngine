@@ -1132,6 +1132,11 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             // end can be handed back.
             func canHandBack() -> Bool { nextToCommit > 0 || !canStreamJoinSegment0 }
 
+            // Before the first init section is in the FIFO another one can still take its place.
+            func isSeamless(_ segment: HLSMediaSegment) -> Bool {
+                segment.initSection == nil || streamInitSection == nil
+            }
+
             func isDue(_ index: Int) -> Bool {
                 guard let dueTimes else { return true }
                 return dueTimes[index] <= Self.monotonicNow()
@@ -1150,7 +1155,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                             item: resolved[nextToSpawn],
                             together: together,
                             allowance: measuresSpeed && canHandBack() ? qualities?.plan.allowance(
-                                media: resolved[nextToSpawn].segment.duration, together: together) : nil
+                                media: resolved[nextToSpawn].segment.duration, together: together,
+                                seamless: isSeamless(resolved[nextToSpawn].segment)) : nil
                         )
                     }
                     nextToSpawn += 1
@@ -1202,7 +1208,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     let segment = resolved[item.index].segment
                     changedQuality = qualities?.plan.arrived(
                         bytes: item.bytes.count, seconds: seconds, media: segment.duration,
-                        together: item.together, mayClimb: segment.initSection == nil) ?? false
+                        together: item.together, seamless: isSeamless(segment)) ?? false
                     if changedQuality { noteQuality("measured", carriesInit: segment.initSection != nil) }
                 }
                 if item.index < 0 {

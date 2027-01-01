@@ -7,6 +7,8 @@ import Foundation
 /// taking as long as it plays is never a reason to go down.
 struct LiveQualityPlan: Equatable, Sendable {
     static let allowedDebtSeconds = 1.5
+    /// Where a change ends the stream and the session opens again, one late segment is left to the reserve.
+    static let allowedDebtAcrossSeamSeconds = 6.0
     /// The share of the measured speed a lower quality may ask for.
     static let safeShare = 0.7
     static let climbMargin = 1.5
@@ -35,23 +37,28 @@ struct LiveQualityPlan: Equatable, Sendable {
     }
 
     /// How long a segment may take before its download is given up for a lower quality. Nil at the lowest.
-    func allowance(media: Double, together: Int) -> Double? {
+    func allowance(media: Double, together: Int, seamless: Bool) -> Double? {
         guard current > 0, media > 0 else { return nil }
-        return (media + Self.allowedDebtSeconds - debt) * Double(max(1, together))
+        return (media + Self.allowedDebt(seamless: seamless) - debt) * Double(max(1, together))
     }
 
-    /// A segment that arrived whole. True when the quality changed.
-    mutating func arrived(bytes: Int, seconds: Double, media: Double, together: Int, mayClimb: Bool) -> Bool {
+    private static func allowedDebt(seamless: Bool) -> Double {
+        seamless ? allowedDebtSeconds : allowedDebtAcrossSeamSeconds
+    }
+
+    /// A segment that arrived whole. True when the quality changed. Only a change that stays inside the stream
+    /// (`seamless`) is worth climbing for.
+    mutating func arrived(bytes: Int, seconds: Double, media: Double, together: Int, seamless: Bool) -> Bool {
         guard bytes > 0, seconds > 0, media > 0 else { return false }
         let share = Double(max(1, together))
         let speed = Double(bytes) * 8 / seconds * share
         debt = max(0, debt + seconds / share - media)
         playedHere += media
-        if debt >= Self.allowedDebtSeconds, current > 0 {
+        if debt >= Self.allowedDebt(seamless: seamless), current > 0 {
             goDown(to: bandwidths[..<current].lastIndex { Double($0) <= speed * Self.safeShare } ?? 0)
             return true
         }
-        guard mayClimb, together == 1, current + 1 < bandwidths.count else { return false }
+        guard seamless, together == 1, current + 1 < bandwidths.count else { return false }
         fastInARow = speed >= Double(bandwidths[current + 1]) * Self.climbMargin ? fastInARow + 1 : 0
         guard fastInARow >= Self.climbSamples, playedHere >= climbAfter else { return false }
         move(to: current + 1)
