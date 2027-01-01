@@ -303,6 +303,13 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     /// only from the ingest task's ordered commit path.
     private var streamInitSection: (section: HLSInitSection, bytes: Data)?
 
+    /// What the init section the demuxer opened with says. The ingest task alone touches it.
+    private var openedProfile: FragmentedInitProfile?
+    /// Whether the init sections of the qualities describe one stream. Nil until two of them were seen.
+    private var qualitiesShareStream: Bool?
+    /// Guarded by `startLock`.
+    private var _pictures = LivePictureTimeline()
+
     /// Set when the ingest ended at a segment whose init section changed (or whose carriage did): the
     /// media sequence of that segment, where a fresh reader picks up. Guarded by `startLock`.
     private var _carriageSeamSequence: Int?
@@ -388,6 +395,26 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
 
     public var companionAudioReader: IOReader? {
         startLock.withLock { _companionAudioReader }
+    }
+
+    func picture(atKeyframe dts: Int64, timescale: Int) -> LivePictureConfig? {
+        startLock.withLock { _pictures.picture(atKeyframe: dts, timescale: timescale) }
+    }
+
+    /// A segment of another quality goes on in the stream the demuxer reads, when both init sections describe the
+    /// same tracks. The new picture is announced for the producer, which writes a new init at that keyframe.
+    private func carriesOn(with section: HLSInitSection, bytes: Data, firstSegment: Data) -> Bool {
+        guard let openedProfile, let next = FragmentedInitProfile(bytes), openedProfile.carriesOn(into: next),
+              let start = openedProfile.pictureStart(ofSegment: firstSegment) else {
+            qualitiesShareStream = false
+            return false
+        }
+        qualitiesShareStream = true
+        streamInitSection = (section, bytes)
+        startLock.withLock { _pictures.announce(next.picture, from: start) }
+        EngineLog.emit("[HLSIngest] the other quality (\(next.picture.width)x\(next.picture.height)) goes on in the same stream",
+                       category: .engine)
+        return true
     }
 
     var subtitleRenditions: [LiveSubtitleRenditionInfo] {
@@ -1134,7 +1161,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
 
             // Before the first init section is in the FIFO another one can still take its place.
             func isSeamless(_ segment: HLSMediaSegment) -> Bool {
-                segment.initSection == nil || streamInitSection == nil
+                segment.initSection == nil || streamInitSection == nil || qualitiesShareStream == true
             }
 
             func isDue(_ index: Int) -> Bool {
@@ -1200,7 +1227,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 }
                 if item.tooSlow {
                     qualities?.plan.gaveUp()
-                    noteQuality("a segment did not arrive in time", carriesInit: resolved[nextToCommit].segment.initSection != nil)
+                    noteQuality("a segment did not arrive in time", staysInStream: isSeamless(resolved[nextToCommit].segment))
                     group.cancelAll()
                     return .tooSlow(index: nextToCommit)
                 }
@@ -1209,7 +1236,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     changedQuality = qualities?.plan.arrived(
                         bytes: item.bytes.count, seconds: seconds, media: segment.duration,
                         together: item.together, seamless: isSeamless(segment)) ?? false
-                    if changedQuality { noteQuality("measured", carriesInit: segment.initSection != nil) }
+                    if changedQuality { noteQuality("measured", staysInStream: isSeamless(segment)) }
                 }
                 if item.index < 0 {
                     initBytes[pendingInits[-1 - item.index]] = item.bytes
@@ -1262,10 +1289,15 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                         try classifyFirstSegment(head, initSection: sectionBytes)
                         if let section, let sectionBytes {
                             streamInitSection = (section, sectionBytes)
+                            openedProfile = qualities == nil ? nil : FragmentedInitProfile(sectionBytes)
                             initToWrite = sectionBytes
                         } else {
                             initToWrite = nil
                         }
+                    } else if segment.initSection != streamInitSection?.section, !segment.discontinuityBefore,
+                              let section = segment.initSection, let bytes = initBytes[section], !bytes.isEmpty,
+                              bytes != streamInitSection?.bytes, carriesOn(with: section, bytes: bytes, firstSegment: head) {
+                        initToWrite = nil
                     } else if segment.initSection != streamInitSection?.section {
                         guard let section = segment.initSection, let current = streamInitSection,
                               initBytes[section] == current.bytes else {
@@ -1367,13 +1399,13 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
 
     /// The change is remembered, since one that needs another init section ends this stream, and the reader that
     /// follows resolves the master again.
-    private func noteQuality(_ reason: String, carriesInit: Bool) {
+    private func noteQuality(_ reason: String, staysInStream: Bool) {
         guard let qualities else { return }
         let plan = qualities.plan
         let isTop = plan.current == plan.bandwidths.count - 1
         LiveQualityMemory.shared.remember(
             isTop ? nil : plan.bandwidths[plan.current], for: playlistURL,
-            seconds: carriesInit ? LiveQualityMemory.keptForReopenSeconds : LiveQualityMemory.keptSeconds)
+            seconds: staysInStream ? LiveQualityMemory.keptSeconds : LiveQualityMemory.keptForReopenSeconds)
         EngineLog.emit("[HLSIngest] quality \(plan.current + 1) of \(plan.bandwidths.count) "
                        + "(bandwidth=\(plan.bandwidths[plan.current])): \(reason)", category: .engine)
     }

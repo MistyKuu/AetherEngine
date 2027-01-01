@@ -59,10 +59,16 @@ final class LiveRecordingTap: @unchecked Sendable {
                        timeBases: timeBases)
     }
 
-    /// Read loop. Never blocks on the disk.
-    func tap(_ packet: UnsafeMutablePointer<AVPacket>, sourceStreamIndex: Int32? = nil) {
+    /// Read loop. Never blocks on the disk. `parameterSets` go in front of the packet's bytes: the file knows only
+    /// the ones the session started with.
+    func tap(_ packet: UnsafeMutablePointer<AVPacket>, sourceStreamIndex: Int32? = nil, parameterSets: [UInt8] = []) {
         guard let data = packet.pointee.data, packet.pointee.size > 0 else { return }
         let bytes = UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size))
+        guard !parameterSets.isEmpty else { return tap(bytes, of: packet, sourceStreamIndex: sourceStreamIndex) }
+        (parameterSets + bytes).withUnsafeBytes { tap($0, of: packet, sourceStreamIndex: sourceStreamIndex) }
+    }
+
+    private func tap(_ bytes: UnsafeRawBufferPointer, of packet: UnsafeMutablePointer<AVPacket>, sourceStreamIndex: Int32?) {
         let index = sourceStreamIndex ?? packet.pointee.stream_index
         let pts = packet.pointee.pts, dts = packet.pointee.dts, duration = packet.pointee.duration
         let key = (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0

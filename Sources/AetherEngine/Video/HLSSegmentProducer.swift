@@ -535,6 +535,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// uses), independent of whether the demuxer emits AV_PKT_DATA_NEW_EXTRADATA. Set at gate-open and each rotation.
     private var activeMuxerVideoExtradata: [UInt8]?
     private var vodH264Configuration: H264ConfigurationTracker?
+    /// The picture of the newest keyframe read, and the one the current muxer was told. Nil is the one the stream opened with.
+    private var sourcePicture: LivePictureConfig?
+    private var muxerPicture: LivePictureConfig?
 
     /// #133 follow-up diag: count of same-PID in-band parameter-set changes rotated in place, surfaced in the log.
     private var samePIDReinitCount = 0
@@ -3000,6 +3003,24 @@ final class HLSSegmentProducer: @unchecked Sendable {
     static func followsPictureChange(_ codecpar: UnsafePointer<AVCodecParameters>) -> Bool {
         let codec = codecpar.pointee.codec_id
         return codec == AV_CODEC_ID_H264 || (codec == AV_CODEC_ID_HEVC && !hasDolbyVisionRecord(codecpar))
+    }
+
+    /// The quality the live reader went to inside this stream, when it is another than the one the muxer describes.
+    /// An fMP4 sample says nothing about it itself.
+    private func changedQualityConfig(_ packet: UnsafeMutablePointer<AVPacket>) -> ReconstructedVideoConfig? {
+        guard isLive, (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0, !pendingVideoProgramSwitch,
+              let picture = sourcePicture, picture != muxerPicture else { return nil }
+        muxerPicture = picture
+        return (picture.isHEVC ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264, picture.width, picture.height, picture.record)
+    }
+
+    /// Pump thread, for every packet in the order the muxer gets them.
+    private func parameterSetsOfChangedPicture(_ packet: UnsafeMutablePointer<AVPacket>, origin: PacketOrigin) -> [UInt8] {
+        guard isLive, origin == .main, packet.pointee.stream_index == videoStreamIndex,
+              (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0, packet.pointee.dts != Int64.min, let liveIngest,
+              sourceVideoTimeBase.num == 1 else { return [] }
+        sourcePicture = liveIngest.picture(atKeyframe: packet.pointee.dts, timescale: Int(sourceVideoTimeBase.den))
+        return sourcePicture?.lengthPrefixedParameterSets ?? []
     }
 
     private func probedH264ParameterSets() -> [UInt8]? {
@@ -5968,6 +5989,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         } else if let incoming = changedHEVCConfig(packet) {
                             // A reconnect can land in a program the session's first init does not describe.
                             pendingJoinVideoConfig = incoming
+                        } else if let incoming = changedQualityConfig(packet) {
+                            pendingJoinVideoConfig = incoming
                         }
                     } else {
                         // Drop HEVC RASL leading B-frames: open-GOP CRA emits B-frames with pts before CRA.pts
@@ -5992,6 +6015,18 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             samePIDReinitCount += 1
                             EngineLog.emit(
                                 "[HLSSegmentProducer] same-PID HEVC parameter-set change #\(samePIDReinitCount) "
+                                + "(\(incoming.width)x\(incoming.height)); versioned init at this keyframe",
+                                category: .session
+                            )
+                            pendingDiscontinuityFlag = true
+                            pendingForceCutFlag = true
+                            pendingVideoProgramSwitch = true
+                            pendingReinitIsAdCreative = false
+                            pendingAdVideoConfig = incoming
+                        }
+                        if let incoming = changedQualityConfig(packet) {
+                            EngineLog.emit(
+                                "[HLSSegmentProducer] another quality of the source "
                                 + "(\(incoming.width)x\(incoming.height)); versioned init at this keyframe",
                                 category: .session
                             )
@@ -7583,7 +7618,8 @@ extension HLSSegmentProducer: LiveRecordingHost {
 
     /// Pump thread. Non-blocking by the sink's contract.
     nonisolated func tapForRecording(_ packet: UnsafeMutablePointer<AVPacket>, origin: PacketOrigin) {
-        recordingTap.tap(packet, sourceStreamIndex: Self.recordingIndex(packet.pointee.stream_index, origin: origin))
+        recordingTap.tap(packet, sourceStreamIndex: Self.recordingIndex(packet.pointee.stream_index, origin: origin),
+                         parameterSets: parameterSetsOfChangedPicture(packet, origin: origin))
     }
 
     /// The index a packet has in a recording. A side demuxer numbers its streams on its own, so the sound of a

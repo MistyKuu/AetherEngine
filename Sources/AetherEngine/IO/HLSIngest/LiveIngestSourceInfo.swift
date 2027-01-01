@@ -113,6 +113,10 @@ protocol LiveIngestSourceInfo: AnyObject, Sendable {
     /// The sound lists of the picked variant's group, nil when its sound is muxed in.
     var soundLists: LiveSoundLists? { get }
 
+    /// The picture from the keyframe at `dts` on, when the reader went to another quality inside the stream. Nil while
+    /// it is the one the stream opened with.
+    func picture(atKeyframe dts: Int64, timescale: Int) -> LivePictureConfig?
+
     /// The URL the host gave the reader's headers for. A sibling rendition fetch sends the credential
     /// headers only to this origin, like the reader's own fetches (audit Vcred-101).
     var credentialOrigin: URL { get }

@@ -499,4 +499,77 @@ struct HLSLiveIngestRefusalTests {
         let first = try #require(got.first)
         #expect(got == (first..<(first + got.count)).map { $0 })
     }
+
+    /// The same master in fMP4, each quality with an init section of its own.
+    private func fragmentedQualities(slowFrom: Int, otherInit: Data) throws -> ScriptedOrigin {
+        let started = Date()
+        let line = NSLock()
+        let master = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=16x16,CODECS="avc1.42c020"
+        hi/media.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=32x48,CODECS="avc1.42c01f"
+        lo/media.m3u8
+        """
+        return try #require(ScriptedOrigin { path, _ in
+            let lower = path.hasPrefix("/lo/")
+            if path == "/master.m3u8" { return .init(status: 200, body: Data(master.utf8)) }
+            if path.hasSuffix("/init.mp4") {
+                return .init(status: 200, body: lower ? otherInit : FragmentedMP4LiveFixture.initSection(.video))
+            }
+            if path.hasSuffix("/media.m3u8") {
+                let count = 4 + Int(Date().timeIntervalSince(started))
+                let text = String(decoding: Self.playlist(count: count, endList: false), as: UTF8.self)
+                    .replacingOccurrences(of: "#EXT-X-MEDIA-SEQUENCE:0", with: "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"")
+                return .init(status: 200, body: Data(text.utf8))
+            }
+            guard let index = Self.segmentIndex(path) else { return .init(status: 404) }
+            if !lower, index >= slowFrom { line.withLock { Thread.sleep(forTimeInterval: 4) } }
+            return .init(status: 200, body: Self.fragment(index, lower: lower))
+        })
+    }
+
+    private static func fragment(_ index: Int, lower: Bool) -> Data {
+        FragmentedMP4LiveFixture.fragment(.video, index: 1 + (index + (lower ? 2 : 0)) % 5,
+                                          decodeTime: Int64(index) * FragmentedMP4LiveFixture.videoFragmentTicks)
+    }
+
+    @Test("in fMP4 the other quality goes on in the same stream, and the new picture is told from its first keyframe")
+    func goesDownInsideAnFMP4Stream() async throws {
+        let origin = try fragmentedQualities(slowFrom: 5, otherInit: FragmentedInitProfileTests.otherPicture())
+        defer { origin.stop() }
+        let reader = HLSLiveIngestReader(playlistURL: origin.url("/master.m3u8"))
+        defer { reader.close() }
+        let opening = FragmentedMP4LiveFixture.initSection(.video)
+        let bytes = (1..<10).reduce(opening.count) { $0 + Self.fragment($1, lower: false).count }
+        let got = try await drain(reader, expectedBytes: bytes)
+        #expect(!reader.endedAtCarriageSeam)
+        let change = try #require((5..<10).first { change in
+            (1..<4).contains { first in
+                let expected = (first..<14).reduce(opening) { $0 + Self.fragment($1, lower: $1 >= change) }
+                return expected.starts(with: got)
+            }
+        }, "every segment once, in order, the lower quality from one of them on, no second init")
+        let profile = try #require(FragmentedInitProfile(opening))
+        func picture(at index: Int) throws -> LivePictureConfig? {
+            reader.picture(atKeyframe: try #require(profile.pictureStart(ofSegment: Self.fragment(index, lower: false))),
+                           timescale: Int(FragmentedMP4LiveFixture.videoTimescale))
+        }
+        #expect(try picture(at: change - 1) == nil)
+        #expect(try picture(at: change)?.width == 32)
+        #expect(try picture(at: change + 1)?.width == 32)
+    }
+
+    @Test("an fMP4 quality on another clock still ends the stream")
+    func otherClockEndsTheStream() async throws {
+        let other = try FragmentedInitProfileTests.patched(FragmentedInitProfileTests.otherPicture(), after: "mdhd",
+                                                           offset: 12, with: [0, 0, 0x3E, 0x80])
+        let origin = try fragmentedQualities(slowFrom: 5, otherInit: other)
+        defer { origin.stop() }
+        let reader = HLSLiveIngestReader(playlistURL: origin.url("/master.m3u8"))
+        defer { reader.close() }
+        _ = try await drain(reader, expectedBytes: .max)
+        #expect(reader.endedAtCarriageSeam)
+        #expect(reader.terminalError == nil)
+    }
 }
