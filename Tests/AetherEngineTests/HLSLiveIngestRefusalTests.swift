@@ -416,4 +416,87 @@ struct HLSLiveIngestRefusalTests {
         #expect(next(5, from: loaded) == loaded)
         #expect(next(9, from: session, canReresolve: false) == session)
     }
+
+    // MARK: - Qualities
+
+    /// A live master with two qualities of 1 s segments that list one more every second. The better one stamps
+    /// its segments with their number, the other one with 100 more. Requests for the slow ones share one line.
+    private func qualities(slowFrom: Int, lowerExists: Bool = true) throws -> ScriptedOrigin {
+        let started = Date()
+        let line = NSLock()
+        let master = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1280x720,CODECS="avc1.42c020,mp4a.40.2"
+        hi/media.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.42c01f,mp4a.40.2"
+        lo/media.m3u8
+        """
+        return try #require(ScriptedOrigin { path, _ in
+            let lower = path.hasPrefix("/lo/")
+            if path == "/master.m3u8" { return .init(status: 200, body: Data(master.utf8)) }
+            if lower, !lowerExists { return .init(status: 404) }
+            if path.hasSuffix("/media.m3u8") {
+                let count = 4 + Int(Date().timeIntervalSince(started))
+                return .init(status: 200, body: Self.playlist(count: count, endList: false))
+            }
+            guard let index = Self.segmentIndex(path) else { return .init(status: 404) }
+            if !lower, index >= slowFrom { line.withLock { Thread.sleep(forTimeInterval: 4) } }
+            return .init(status: 200, body: Self.segment(lower ? 100 + index : index))
+        })
+    }
+
+    private func stamps(_ data: Data) -> [Int] {
+        stride(from: 2, to: data.count, by: 4 * 188).map { Int(data[$0]) }
+    }
+
+    @Test("a better quality that stops keeping up is left at the segment that did not come, with none lost")
+    func goesDown() async throws {
+        let origin = try qualities(slowFrom: 5)
+        defer { origin.stop() }
+        let reader = HLSLiveIngestReader(playlistURL: origin.url("/master.m3u8"))
+        defer { reader.close() }
+        let got = stamps(try await drain(reader, expectedBytes: 9 * 4 * 188))
+        #expect(reader.terminalError == nil)
+        let first = try #require(got.first)
+        #expect(got == (first..<5).map { $0 } + (105..<(105 + got.count - (5 - first))).map { $0 })
+        #expect(LiveQualityMemory.shared.bandwidth(for: origin.url("/master.m3u8")) == 800_000)
+    }
+
+    @Test("a better quality too slow from the first segment is left after the join, with none lost or twice")
+    func goesDownFromTheStart() async throws {
+        let origin = try qualities(slowFrom: 0)
+        defer { origin.stop() }
+        let reader = HLSLiveIngestReader(playlistURL: origin.url("/master.m3u8"))
+        defer { reader.close() }
+        let got = stamps(try await drain(reader, expectedBytes: 9 * 4 * 188))
+        #expect(reader.terminalError == nil)
+        let numbers = got.map { $0 % 100 }
+        let first = try #require(numbers.first)
+        #expect(numbers == (first..<(first + got.count)).map { $0 })
+        #expect(got.last ?? 0 >= 100)
+    }
+
+    @Test("the next reader of the master starts at the quality the last one went down to")
+    func startsWhereItEnded() async throws {
+        let origin = try qualities(slowFrom: 0)
+        defer { origin.stop() }
+        LiveQualityMemory.shared.remember(800_000, for: origin.url("/master.m3u8"))
+        let reader = HLSLiveIngestReader(playlistURL: origin.url("/master.m3u8"))
+        defer { reader.close() }
+        let got = stamps(try await drain(reader, expectedBytes: 2 * 4 * 188))
+        #expect(got.allSatisfy { $0 >= 100 })
+        #expect(origin.requestCount("/hi/media.m3u8") == 0)
+    }
+
+    @Test("without the other quality at the address the master names, the stream stays where it is")
+    func staysWhenTheOtherIsGone() async throws {
+        let origin = try qualities(slowFrom: 5, lowerExists: false)
+        defer { origin.stop() }
+        let reader = HLSLiveIngestReader(playlistURL: origin.url("/master.m3u8"))
+        defer { reader.close() }
+        let got = stamps(try await drain(reader, expectedBytes: 6 * 4 * 188))
+        #expect(reader.terminalError == nil)
+        let first = try #require(got.first)
+        #expect(got == (first..<(first + got.count)).map { $0 })
+    }
 }

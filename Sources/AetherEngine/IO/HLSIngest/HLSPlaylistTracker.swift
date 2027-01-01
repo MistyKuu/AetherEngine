@@ -194,6 +194,11 @@ struct HLSPlaylistTracker {
         return taken
     }
 
+    /// Hands out again from `sequence`, for a batch that was given up before that segment.
+    mutating func handBack(from sequence: Int) {
+        nextSequence = min(sequence, nextSequence ?? sequence)
+    }
+
     mutating func newSegments(in playlist: HLSMediaPlaylist) -> [HLSMediaSegment] {
         let windowStart = playlist.mediaSequence
         // The parser rejects a MEDIA-SEQUENCE outside `0...Int.max/2` (audit NET-3), but the struct

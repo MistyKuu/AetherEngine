@@ -7,6 +7,27 @@ struct HLSVariant: Equatable {
     let audioGroupID: String?
     /// nil when the variant declares no subtitle group (AE#359).
     let subtitleGroupID: String?
+    var codecs: String?
+    var resolution: String?
+
+    private static let pictureCodecs = ["avc1", "avc3", "hvc1", "hev1", "dvh1", "dvhe", "av01", "vp09"]
+
+    /// The kind of picture, nil when the master does not say.
+    var pictureCodec: String? {
+        codecs?.split(separator: ",")
+            .map { String($0.trimmingCharacters(in: .whitespaces).prefix(4)) }
+            .first { Self.pictureCodecs.contains($0) }
+    }
+
+    /// The kind of sound, nil when the master does not say. The AAC profiles are one kind.
+    var soundCodec: String? {
+        codecs?.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !Self.pictureCodecs.contains(String($0.prefix(4))) }
+            .map { ["mp4a.40.2", "mp4a.40.5", "mp4a.40.29"].contains($0) ? "aac" : $0 }
+    }
+
+    var hasPicture: Bool { resolution != nil || pictureCodec != nil }
 }
 
 /// EXT-X-MEDIA:TYPE=AUDIO with a URI. Companion reader ingests chosen rendition for demuxed-audio variants (ARD-style).
@@ -186,11 +207,15 @@ enum HLSPlaylistParser {
         var pendingBandwidth: Int?
         var pendingAudioGroup: String?
         var pendingSubtitleGroup: String?
+        var pendingCodecs: String?
+        var pendingResolution: String?
         for line in lines {
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
                 pendingBandwidth = attribute("BANDWIDTH", in: line).flatMap(Int.init) ?? 0
                 pendingAudioGroup = attribute("AUDIO", in: line)
                 pendingSubtitleGroup = attribute("SUBTITLES", in: line)
+                pendingCodecs = attribute("CODECS", in: line)
+                pendingResolution = attribute("RESOLUTION", in: line)
             } else if line.hasPrefix("#EXT-X-MEDIA:") {
                 if attribute("TYPE", in: line) == "AUDIO",
                    let uri = attribute("URI", in: line),
@@ -218,7 +243,8 @@ enum HLSPlaylistParser {
             } else if !line.hasPrefix("#"), let bw = pendingBandwidth {
                 variants.append(HLSVariant(bandwidth: bw, uri: line,
                                            audioGroupID: pendingAudioGroup,
-                                           subtitleGroupID: pendingSubtitleGroup))
+                                           subtitleGroupID: pendingSubtitleGroup,
+                                           codecs: pendingCodecs, resolution: pendingResolution))
                 pendingBandwidth = nil
                 pendingAudioGroup = nil
                 pendingSubtitleGroup = nil

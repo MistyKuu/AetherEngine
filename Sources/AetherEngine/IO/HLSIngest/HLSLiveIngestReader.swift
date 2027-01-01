@@ -557,6 +557,10 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
 
     private let diagnosticContext: SourceNetworkDiagnostics.Context?
 
+    /// The other qualities of the master, nil when there is one or the reader was given a media playlist.
+    /// The ingest task alone touches it.
+    private var qualities: LiveQualityLadder?
+
     /// The reader the engine builds for its own live reroutes (AE#168 / AE#363 / AE#199).
     static func engineIngest(playlistURL: URL, httpHeaders: [String: String],
                              diagnosticContext: SourceNetworkDiagnostics.Context?) -> HLSLiveIngestReader {
@@ -815,6 +819,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             let (resolvedURL, seedPlaylist) = try await resolveMediaPlaylistURL()
             partnerCoordination?.record([playlistURL, resolvedURL], for: role)
             var mediaURL = resolvedURL
+            var askedURL = resolvedURL
+            var playedURL = resolvedURL
             // A media playlist the host's URL led to directly (through redirects, as an IPTV panel's
             // tokenized session URL), which that URL can lead to afresh when the session expires.
             let mediaURLIsReresolvable = seedPlaylist != nil && mediaURL != playlistURL
@@ -832,8 +838,23 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     media = seeded // reuse playlist parsed during resolve to avoid a redundant fetch
                     pendingPlaylist = nil
                 } else {
-                    let (fetched, refreshedURL) = try await refreshMediaPlaylist(
-                        mediaURL, canReresolve: mediaURLIsReresolvable)
+                    if let address = qualities?.address, address != askedURL {
+                        askedURL = address
+                        mediaURL = address
+                    }
+                    let fetched: HLSMediaPlaylist
+                    let refreshedURL: URL
+                    do {
+                        (fetched, refreshedURL) = try await refreshMediaPlaylist(
+                            mediaURL, canReresolve: mediaURLIsReresolvable)
+                        playedURL = refreshedURL
+                    } catch let error as HLSIngestError where mediaURL == qualities?.address && mediaURL != playedURL {
+                        EngineLog.emit("[HLSIngest] the other quality cannot be read (\(error)); staying", category: .engine)
+                        LiveQualityMemory.shared.remember(nil, for: playlistURL)
+                        qualities = nil
+                        mediaURL = playedURL
+                        continue
+                    }
                     partnerCoordination?.record([refreshedURL], for: role)
                     mediaURL = refreshedURL
                     media = fetched
@@ -945,6 +966,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     let pacedArrivalsFrom = joinBurst ?? 0
                     let durations = fresh.map(\.duration)
                     let outcome = try await ingestSegmentBatch(fresh, mediaURL: mediaURL, dueTimes: dueTimes,
+                                                       measuresSpeed: pacer == nil,
                                                        onDelivered: { [self] index in
                         let now = Self.monotonicNow()
                         startLock.withLock {
@@ -965,6 +987,10 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     switch outcome {
                     case .committed: break
                     case .closed: return // FIFO closed underneath us
+                    case .tooSlow(let index):
+                        if let firstSequence { tracker.handBack(from: firstSequence + index) }
+                        if isJoin, index > 0 { startLock.withLock { _joinBatchCommitted = true } }
+                        continue
                     case .carriageSeam(let index):
                         let seam = firstSequence.map { $0 + index }
                         startLock.withLock { _carriageSeamSequence = seam }
@@ -1035,6 +1061,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         case committed
         case closed
         case carriageSeam(index: Int)
+        case tooSlow(index: Int)
     }
 
     /// fMP4: the init section of a segment (`EXT-X-MAP`) is fetched alongside the batch's first
@@ -1044,6 +1071,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     /// later one. The batch then stops in front of that segment (`carriageSeam`).
     private func ingestSegmentBatch(_ segments: [HLSMediaSegment], mediaURL: URL,
                                     dueTimes: [Double]? = nil,
+                                    measuresSpeed: Bool = false,
                                     onDelivered: (Int) -> Void = { _ in }) async throws -> BatchOutcome {
         // Resolve request origins before choosing the window. A bad segment URI fails the batch;
         // a bad key URI still matters only if its segment is present.
@@ -1099,6 +1127,11 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             var initBytes: [HLSInitSection: Data] = [:]
             if let carried { initBytes[carried.section] = carried.bytes }
 
+            var changedQuality = false
+            // The first segment of a join may already be on its way into the FIFO, so nothing ahead of its
+            // end can be handed back.
+            func canHandBack() -> Bool { nextToCommit > 0 || !canStreamJoinSegment0 }
+
             func isDue(_ index: Int) -> Bool {
                 guard let dueTimes else { return true }
                 return dueTimes[index] <= Self.monotonicNow()
@@ -1110,10 +1143,14 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     if nextToSpawn == 0, canStreamJoinSegment0 {
                         spawnProgressiveJoinFetch(into: &group, index: 0, item: resolved[0])
                     } else {
+                        let together = min(currentWindow(), resolved.count - nextToCommit)
                         spawnFetch(
                             into: &group,
                             index: nextToSpawn,
-                            item: resolved[nextToSpawn]
+                            item: resolved[nextToSpawn],
+                            together: together,
+                            allowance: measuresSpeed && canHandBack() ? qualities?.plan.allowance(
+                                media: resolved[nextToSpawn].segment.duration, together: together) : nil
                         )
                     }
                     nextToSpawn += 1
@@ -1154,6 +1191,19 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 if item.closedFIFO {
                     group.cancelAll()
                     return .closed
+                }
+                if item.tooSlow {
+                    qualities?.plan.gaveUp()
+                    noteQuality("a segment did not arrive in time", carriesInit: resolved[nextToCommit].segment.initSection != nil)
+                    group.cancelAll()
+                    return .tooSlow(index: nextToCommit)
+                }
+                if measuresSpeed, !changedQuality, let seconds = item.seconds, item.index >= 0 {
+                    let segment = resolved[item.index].segment
+                    changedQuality = qualities?.plan.arrived(
+                        bytes: item.bytes.count, seconds: seconds, media: segment.duration,
+                        together: item.together, mayClimb: segment.initSection == nil) ?? false
+                    if changedQuality { noteQuality("measured", carriesInit: segment.initSection != nil) }
                 }
                 if item.index < 0 {
                     initBytes[pendingInits[-1 - item.index]] = item.bytes
@@ -1241,6 +1291,10 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     }
                     onDelivered(nextToCommit - 1)
                 }
+                if changedQuality, canHandBack(), nextToCommit < resolved.count {
+                    group.cancelAll()
+                    return .tooSlow(index: nextToCommit)
+                }
                 spawnDue()
             }
             // Every segment and init section was spawned, so a drained group with segments left would
@@ -1299,6 +1353,23 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         let bytes: Data
         let streamedToFIFO: Bool
         let closedFIFO: Bool
+        /// How long the download took, and among how many it shared the line.
+        var seconds: Double?
+        var together = 1
+        var tooSlow = false
+    }
+
+    /// The change is remembered, since one that needs another init section ends this stream, and the reader that
+    /// follows resolves the master again.
+    private func noteQuality(_ reason: String, carriesInit: Bool) {
+        guard let qualities else { return }
+        let plan = qualities.plan
+        let isTop = plan.current == plan.bandwidths.count - 1
+        LiveQualityMemory.shared.remember(
+            isTop ? nil : plan.bandwidths[plan.current], for: playlistURL,
+            seconds: carriesInit ? LiveQualityMemory.keptForReopenSeconds : LiveQualityMemory.keptSeconds)
+        EngineLog.emit("[HLSIngest] quality \(plan.current + 1) of \(plan.bandwidths.count) "
+                       + "(bandwidth=\(plan.bandwidths[plan.current])): \(reason)", category: .engine)
     }
 
     /// Leading bytes buffered before deciding whether a clear main-video join segment can stream
@@ -1398,7 +1469,9 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     private func spawnFetch(
         into group: inout ThrowingTaskGroup<BatchFetchItem, Error>,
         index: Int,
-        item: (segment: HLSMediaSegment, url: URL, keyURL: URL?)
+        item: (segment: HLSMediaSegment, url: URL, keyURL: URL?),
+        together: Int,
+        allowance: Double?
     ) {
         group.addTask {
             let prefetchedKey: Task<Data, Error>?
@@ -1416,10 +1489,18 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             }
             defer { prefetchedKey?.cancel() }
 
-            let fetched = try await self.fetchSegment(item.url, duration: item.segment.duration,
-                                                      byteRange: item.segment.byteRange)
+            let startedAt = Self.monotonicNow()
+            guard let fetched = try await Self.within(allowance, {
+                try await self.fetchSegment(item.url, duration: item.segment.duration,
+                                            byteRange: item.segment.byteRange)
+            }) else {
+                return BatchFetchItem(index: index, bytes: Data(), streamedToFIFO: false, closedFIFO: false,
+                                      tooSlow: true)
+            }
+            let seconds = Self.monotonicNow() - startedAt
             guard !fetched.isEmpty, let crypt = item.segment.crypt else {
-                return BatchFetchItem(index: index, bytes: fetched, streamedToFIFO: false, closedFIFO: false)
+                return BatchFetchItem(index: index, bytes: fetched, streamedToFIFO: false, closedFIFO: false,
+                                      seconds: seconds, together: together)
             }
             guard let keyURL = item.keyURL else {
                 throw HLSIngestError.segmentDecryptFailed(reason: "unresolvable key URI")
@@ -1437,8 +1518,24 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 index: index,
                 bytes: try self.decryptSegment(fetched, key: key, crypt: crypt),
                 streamedToFIFO: false,
-                closedFIFO: false
+                closedFIFO: false,
+                seconds: seconds,
+                together: together
             )
+        }
+    }
+
+    /// Nil when `work` is not done within `seconds`. It is cancelled then.
+    private static func within(_ seconds: Double?, _ work: @escaping @Sendable () async throws -> Data) async throws -> Data? {
+        guard let seconds else { return try await work() }
+        return try await withThrowingTaskGroup(of: Data?.self) { group in
+            group.addTask { try await work() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? nil
         }
     }
 
@@ -1554,9 +1651,12 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             // may resolve a master and install a companion.
             guard role == .mainVideo else { throw HLSIngestError.demuxedAudioNotSupported }
             guard let best = master.variants.max(by: { $0.bandwidth < $1.bandwidth }),
-                  let url = HLSPlaylistParser.resolve(uri: best.uri, against: finalURL) else {
+                  let top = HLSPlaylistParser.resolve(uri: best.uri, against: finalURL) else {
                 throw HLSIngestError.playlistInvalid(reason: "no usable variant")
             }
+            qualities = LiveQualityLadder(master: finalURL, variants: master.variants, like: best,
+                                          remembered: LiveQualityMemory.shared.bandwidth(for: playlistURL))
+            let url = qualities?.address ?? top
             // Demuxed-audio variant: companion reader ingests the rendition playlist for the side demuxer (ARD-style channels). Installed before this function returns so the ordering guarantee holds.
             if allowsCompanionAudio, let group = best.audioGroupID, master.demuxedAudioGroupIDs.contains(group) {
                 let groupRenditions = master.audioRenditions.filter { $0.groupID == group }
@@ -1624,7 +1724,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     category: .engine
                 )
             }
-            EngineLog.emit("[HLSIngest] master playlist: picked variant bandwidth=\(best.bandwidth)", category: .engine)
+            EngineLog.emit("[HLSIngest] master playlist: picked variant bandwidth=\(qualities.map { $0.plan.bandwidths[$0.plan.current] } ?? best.bandwidth)", category: .engine)
             return (url, nil)
         }
     }
