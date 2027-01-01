@@ -307,6 +307,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     private var openedProfile: FragmentedInitProfile?
     /// Whether the init sections of the qualities describe one stream. Nil until two of them were seen.
     private var qualitiesShareStream: Bool?
+    private var askedForOtherInit = false
     private var qualityInStream: Int?
     /// A recorded stream lost a segment at a quality it was held at, so the change may end the stream.
     private var lostWhileHeld = false
@@ -424,7 +425,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     /// A segment of another quality goes on in the stream the demuxer reads, when both init sections describe the
     /// same tracks. The new picture is announced for the producer, which writes a new init at that keyframe.
     private func carriesOn(with section: HLSInitSection, bytes: Data, firstSegment: Data) -> Bool {
-        guard startLock.withLock({ _followsPictures }), let openedProfile, let next = FragmentedInitProfile(bytes), openedProfile.carriesOn(into: next),
+        guard startLock.withLock({ _followsPictures }), let openedProfile,
+              let next = FragmentedInitProfile(bytes), openedProfile.carriesOn(into: next),
               let start = openedProfile.pictureStart(ofSegment: firstSegment) else {
             qualitiesShareStream = false
             return false
@@ -1065,6 +1067,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     return
                 }
                 if fresh.isEmpty {
+                    await learnWhetherQualitiesShareStream()
                     try await Task.sleep(nanoseconds: UInt64(refreshInterval * 1_000_000_000))
                 }
             }
@@ -1084,6 +1087,21 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             closeCompanionOnTerminalFailure()
             fifo.cancel()
         }
+    }
+
+    /// Asked once, while nothing is left to download. The first slow segment then already has the short patience of a
+    /// change inside the stream. Two small requests, and a failed one leaves the question to the change itself.
+    private func learnWhetherQualitiesShareStream() async {
+        guard !askedForOtherInit, qualitiesShareStream == nil, let qualities, qualities.plan.current > 0,
+              let openedProfile, startLock.withLock({ _followsPictures }) else { return }
+        askedForOtherInit = true
+        let lower = qualities.plan.current - 1
+        guard let (playlist, url) = try? await fetchPlaylist(qualities.addresses[lower]), case .media(let media) = playlist,
+              let section = media.segments.last?.initSection,
+              let bytes = try? await fetchInitSection(section, mediaURL: url) else { return }
+        qualitiesShareStream = FragmentedInitProfile(bytes).map(openedProfile.carriesOn) ?? false
+        EngineLog.emit("[HLSIngest] the next lower quality \(qualitiesShareStream == true ? "can go on in this stream" : "needs a stream of its own")",
+                       category: .engine)
     }
 
     private func closeCompanionOnTerminalFailure() {
