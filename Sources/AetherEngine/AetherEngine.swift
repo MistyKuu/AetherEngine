@@ -6130,6 +6130,12 @@ public final class AetherEngine: ObservableObject {
         }
         var startPosition = startPosition
         var options = options
+        var audioSourceStreamIndex = audioSourceStreamIndex
+        if case .custom(let reader, _) = source, let ingest = reader as? HLSLiveIngestReader {
+            let asked = audioSourceStreamIndex.map { Int($0) }
+            ingest.wantSound(id: asked, languages: options.preferredAudioLanguages)
+            if LiveSoundLists.index(ofID: asked) != nil { audioSourceStreamIndex = nil }
+        }
         // AE#1148: a killed session's directories go at the next load of any route, not only at the
         // next segment cache or disk spool. Off the load's path; a sweep spares live owners.
         sweepAtLoad()

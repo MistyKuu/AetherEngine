@@ -13,6 +13,8 @@ struct HLSVariant: Equatable {
 struct HLSAudioRendition: Equatable {
     let groupID: String
     let uri: String
+    var name = ""
+    var language: String?
     let isDefault: Bool
 }
 
@@ -197,6 +199,8 @@ enum HLSPlaylistParser {
                     audioRenditions.append(HLSAudioRendition(
                         groupID: group,
                         uri: uri,
+                        name: attribute("NAME", in: line) ?? "",
+                        language: attribute("LANGUAGE", in: line),
                         isDefault: attribute("DEFAULT", in: line) == "YES"
                     ))
                 } else if attribute("TYPE", in: line) == "SUBTITLES",

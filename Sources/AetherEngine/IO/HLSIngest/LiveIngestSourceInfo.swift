@@ -11,6 +11,50 @@ struct LiveSubtitleRenditionInfo: Equatable, Sendable {
     let playlistURL: URL
 }
 
+/// The sound lists of a live master, each a playlist of its own, and the one the session reads.
+///
+/// Every list numbers its streams from 0, so a stream index cannot tell two of them apart. A list has an id
+/// above every stream index instead, which the host passes back as `audioSourceStreamIndex` on a fresh load.
+struct LiveSoundLists: Equatable, Sendable {
+    struct Entry: Equatable, Sendable {
+        let name: String
+        let language: String?
+        let isDefault: Bool
+    }
+
+    static let firstID = 1 << 16
+
+    let entries: [Entry]
+    let chosen: Int
+
+    static func id(at index: Int) -> Int { firstID + index }
+
+    static func index(ofID id: Int?) -> Int? {
+        guard let id, id >= firstID else { return nil }
+        return id - firstID
+    }
+
+    /// The list asked for by id, else the first one in a preferred language, else the provider's default.
+    static func choose(among entries: [Entry], id: Int?, languages: [String]) -> Int? {
+        if let asked = index(ofID: id), entries.indices.contains(asked) { return asked }
+        for language in languages {
+            if let match = entries.firstIndex(where: { AetherEngine.languageMatches($0.language, language) }) {
+                return match
+            }
+        }
+        return entries.firstIndex { $0.isDefault } ?? entries.indices.first
+    }
+
+    /// The tracks a host lists, one for each sound list. Only the list that is read says what it carries, so the
+    /// others show its codec and channels.
+    func tracks(like read: TrackInfo?) -> [TrackInfo] {
+        entries.enumerated().map { index, entry in
+            TrackInfo(id: Self.id(at: index), name: entry.name, codec: read?.codec ?? "", language: entry.language,
+                      channels: read?.channels ?? 0, isDefault: entry.isDefault)
+        }
+    }
+}
+
 /// Implemented by live readers to expose upstream cadence and companion audio; the engine uses these to shape the local playlist and side-demuxer.
 protocol LiveIngestSourceInfo: AnyObject, Sendable {
     /// Whether this reader left media out between two packets that start at these bytes, for the producer to tell
@@ -65,6 +109,9 @@ protocol LiveIngestSourceInfo: AnyObject, Sendable {
     /// source is a direct media playlist (AE#359). Set by the resolver before any main-stream byte
     /// flows, like `companionAudioReader`, so it is final once the load reads it.
     var subtitleRenditions: [LiveSubtitleRenditionInfo] { get }
+
+    /// The sound lists of the picked variant's group, nil when its sound is muxed in.
+    var soundLists: LiveSoundLists? { get }
 
     /// The URL the host gave the reader's headers for. A sibling rendition fetch sends the credential
     /// headers only to this origin, like the reader's own fetches (audit Vcred-101).

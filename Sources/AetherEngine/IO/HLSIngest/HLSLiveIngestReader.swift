@@ -135,6 +135,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     private var _companionAudioReader: HLSLiveIngestReader?
     /// AE#359: SUBTITLES renditions of the picked variant, resolved to absolute URLs. Metadata only.
     private var _subtitleRenditions: [LiveSubtitleRenditionInfo] = []
+    private var _soundLists: LiveSoundLists?
+    private var _wantedSound: (id: Int?, languages: [String]) = (nil, [])
     /// AE#359: EXT-X-PROGRAM-DATE-TIME of the first segment this reader joined at, i.e. the wall time
     /// the engine's own timeline starts at. The anchor a sibling rendition is placed against.
     private var _joinWallClock: Date?
@@ -390,6 +392,15 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
 
     var subtitleRenditions: [LiveSubtitleRenditionInfo] {
         startLock.withLock { _subtitleRenditions }
+    }
+
+    var soundLists: LiveSoundLists? {
+        startLock.withLock { _soundLists }
+    }
+
+    /// Which sound list to read. Counts until the master is resolved.
+    func wantSound(id: Int?, languages: [String]) {
+        startLock.withLock { _wantedSound = (id, languages) }
     }
 
     var joinWallClock: Date? {
@@ -1549,9 +1560,12 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             // Demuxed-audio variant: companion reader ingests the rendition playlist for the side demuxer (ARD-style channels). Installed before this function returns so the ordering guarantee holds.
             if allowsCompanionAudio, let group = best.audioGroupID, master.demuxedAudioGroupIDs.contains(group) {
                 let groupRenditions = master.audioRenditions.filter { $0.groupID == group }
-                // DEFAULT=YES is the provider's pick; first entry is the fallback (groups with URI entries are non-empty by construction).
-                guard let rendition = groupRenditions.first(where: { $0.isDefault })
-                        ?? groupRenditions.first,
+                let entries = groupRenditions.map {
+                    LiveSoundLists.Entry(name: $0.name, language: $0.language, isDefault: $0.isDefault)
+                }
+                let wanted = startLock.withLock { _wantedSound }
+                let chosen = LiveSoundLists.choose(among: entries, id: wanted.id, languages: wanted.languages)
+                guard let chosen, case let rendition = groupRenditions[chosen],
                       let audioURL = HLSPlaylistParser.resolve(uri: rendition.uri, against: finalURL) else {
                     EngineLog.emit(
                         "[HLSIngest] variant audio is a separate rendition (group \"\(group)\") "
@@ -1561,10 +1575,12 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                     throw HLSIngestError.demuxedAudioNotSupported
                 }
                 EngineLog.emit(
-                    "[HLSIngest] demuxed audio rendition (group \"\(group)\", default=\(rendition.isDefault)): "
+                    "[HLSIngest] demuxed audio rendition (group \"\(group)\", \(chosen + 1) of \(entries.count), "
+                    + "language=\(rendition.language ?? "nil"), default=\(rendition.isDefault)): "
                     + "starting companion reader on \(audioURL.lastPathComponent)",
                     category: .engine
                 )
+                startLock.withLock { _soundLists = LiveSoundLists(entries: entries, chosen: chosen) }
                 let coordination = PartnerCoordination()
                 coordination.markStarted(role: .mainVideo)
                 coordination.record([credentialOrigin, playlistURL, finalURL, url], for: .mainVideo)

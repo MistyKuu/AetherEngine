@@ -3346,12 +3346,15 @@ extension AetherEngine {
         guard let session = nativeVideoSession else { return }
         // Demuxed-audio: publish the side demuxer's list so picker and active index share one stream numbering.
         let sideTracks = session.companionAudioTracks
+        let active = session.activeAudioSourceStreamIndex
+        let soundLists = (customReader as? LiveIngestSourceInfo)?.soundLists.flatMap { $0.entries.count > 1 ? $0 : nil }
         if !sideTracks.isEmpty {
-            audioTracks = sideTracks
+            audioTracks = soundLists?.tracks(like: sideTracks.first { $0.id == Int(active) } ?? sideTracks.first)
+                ?? sideTracks
             applyConfirmedTrackFlags()   // #214 follow-up: a whole-list swap must not drop confirmed JOC
         }
-        let active = session.activeAudioSourceStreamIndex
-        let resolved: Int? = active >= 0 ? Int(active) : nil
+        let resolved: Int? = sideTracks.isEmpty ? (active >= 0 ? Int(active) : nil)
+            : soundLists.map { LiveSoundLists.id(at: $0.chosen) } ?? (active >= 0 ? Int(active) : nil)
         if activeAudioTrackIndex != resolved {
             EngineLog.emit(
                 "[AetherEngine] published active audio reconciled to the session's real pick: "
